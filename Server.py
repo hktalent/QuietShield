@@ -317,7 +317,7 @@ LOG_SHELL = """<!DOCTYPE html>
   <span id="expMsg" class="exp-msg"></span>
 </div>
 <div class="pgbar" id="pgbar"></div>
-<table>
+<table class="log-tbl">  <!-- 日志页专用：客户端IP / UA 两列由 css/1.css 隐藏（数据仍在库里，导出证据包照旧带上），界面只留 时间/标签/持续秒/峰值dB/录音，手机横屏可看全 -->
 <thead>
 <tr>
 <th>事件触发时间</th>

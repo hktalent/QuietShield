@@ -183,3 +183,54 @@ th.th-sort:hover{color:var(--cyan)}
 .exp-btn:hover{background:rgba(34,211,238,.15)}
 .exp-btn:disabled{opacity:.5;cursor:default}
 .exp-msg{font-size:11px;color:var(--cyan);font-family:var(--mono)}
+
+/* ===== 服务端日志页（logs/noise_log_*.html）：IP/UA 隐藏，其余列必须完整可见 =====
+ * 背景：日志页原来 7 列 + table-layout:fixed，手机上每列只有 ~110px，
+ * 时间列被 ellipsis 截成 "2026-11-29 01:2…"、录音列三个按钮也被裁掉，横屏同样看不全。
+ * 现在：
+ *   1) 只保留 事件触发时间 / 标签 / 持续秒 / 峰值dB / 录音 五列（第 6、7 列＝客户端IP、UA 隐藏），
+ *      IP/UA 数据仍保留在 DOM、SQLite 和离线证据包里，只是界面不占地方；
+ *   2) 改成按内容分配宽度（table-layout:auto），并取消全局的省略号裁切；
+ *   3) 时间列可在窄屏折成两行，录音列按内容展开，永不裁切；
+ *   4) 手机竖屏/横屏各收一档字号与内边距，横屏能一屏看全。
+ * 选择器同时写 `body>table`（历史日志页的表格是 body 的直接子节点，没有 class）
+ * 和 `table.log-tbl`（新生成的外壳页带 class），保证旧文件不改也立即生效。 */
+body>table, table.log-tbl{table-layout:auto;font-size:11px}
+body>table th:nth-child(6), body>table th:nth-child(7),
+body>table td:nth-child(6), body>table td:nth-child(7),
+table.log-tbl th:nth-child(6), table.log-tbl th:nth-child(7),
+table.log-tbl td:nth-child(6), table.log-tbl td:nth-child(7){display:none!important}
+body>table th, body>table td,
+table.log-tbl th, table.log-tbl td{padding:5px 6px;overflow:visible;text-overflow:clip;text-align:left}
+body>table td:nth-child(1), body>table th:nth-child(1),
+table.log-tbl td:nth-child(1), table.log-tbl th:nth-child(1){white-space:normal;word-break:break-all}
+body>table td:nth-child(2), body>table th:nth-child(2),
+table.log-tbl td:nth-child(2), table.log-tbl th:nth-child(2){white-space:normal}
+body>table td:nth-child(3), body>table td:nth-child(4), body>table th:nth-child(3), body>table th:nth-child(4),
+table.log-tbl td:nth-child(3), table.log-tbl td:nth-child(4),
+table.log-tbl th:nth-child(3), table.log-tbl th:nth-child(4){white-space:nowrap}
+/* 录音列用 width:1% 的经典写法锁定为「按内容收缩、但不小于内容」：
+ * 不加这条时，某些视口（竖屏 390、带垂直滚动条）下 Chrome 会把这一列压到 40px 左右，
+ * 三个播放按钮溢出到视口外被裁掉 —— 而按需求这一列必须永远完整可见。 */
+body>table td.au, body>table th:nth-child(5),
+table.log-tbl td.au, table.log-tbl th:nth-child(5){width:1%;white-space:nowrap;overflow:visible}
+/* 手机（竖屏 + 横屏都算窄屏）：字号和内边距各收一档，把宽度让给时间与录音 */
+@media(max-width:760px){
+  body>table, table.log-tbl{font-size:10px}
+  body>table th, body>table td, table.log-tbl th, table.log-tbl td{padding:4px 4px}
+  body>table td.au .au-btn, table.log-tbl td.au .au-btn{padding:1px 4px;margin-right:2px;font-size:11px}
+  body>table td.au .au-btn.au-ico, table.log-tbl td.au .au-btn.au-ico{padding:1px 4px;font-size:12px}
+}
+/* 超窄屏（≤430px，如 iPhone SE 竖屏 320~375）：只让出「标签」列。
+ * 日志页本身是按标签分页的（标题里已写明标签），这一列信息重复，
+ * 让出的宽度留给 事件触发时间 / 峰值dB / 录音 三列 —— 这三列要求始终完整可见。 */
+@media(max-width:430px){
+  body>table th:nth-child(2), body>table td:nth-child(2),
+  table.log-tbl th:nth-child(2), table.log-tbl td:nth-child(2){display:none!important}
+}
+/* 手机横屏（高度受限）：进一步压缩行高，保证多行记录也在首屏可见 */
+@media(orientation:landscape) and (max-height:540px){
+  body>table, table.log-tbl{font-size:10px}
+  body>table th, body>table td, table.log-tbl th, table.log-tbl td{padding:3px 4px}
+  body>table thead th, table.log-tbl thead th{font-size:9px}
+}

@@ -418,6 +418,7 @@ function flushNetInfo(){
 /* 逐个探测服务端自报的内网地址：能连上（且证书受信）才切换，否则保持公网同源 */
 function probeLan(d){
   if(!d||!d.ok||!d.lan||!d.lan.length) return;
+  // 兜底端口 8808 与服务端实际监听端口一致（Server.py: ADDR=('0.0.0.0', 8808)）
   var port=d.port||parseInt(location.port||"8808",10);
   var cands=[];
   for(var i=0;i<d.lan.length;i++){ if(d.lan[i]!==location.hostname) cands.push(d.lan[i]); }
@@ -1049,15 +1050,33 @@ var gpsLat=null, gpsLon=null, gpsWatchId=null;
  *   偶尔成功的那次都是刚好命中了系统缓存的位置；
  * - 结论：必须用 watchPosition 挂**常驻订阅**，订阅在，系统才有时间把 Wi-Fi 扫描算出来；
  * - code=2 只是"这一轮还没算出来"，不代表定位服务关闭 → 不清订阅、不退化成单点轮询；
- *   只有连续 90 秒毫无结果才重建一次订阅（重建会重新触发一轮扫描）。 */
-var gpsShotTimer=0, gpsRetryTimer=0, gpsFailStreak=0, gpsState="idle", gpsLastErr=null, gpsNextRetryMs=3000;
-var gpsWaitStartTs=0;         // 「还没有坐标」这一轮的开始时间，用于显示已等待秒数
-var GPS_STALL_MS=300000;      // 常驻订阅存活时的最长等待：macOS 的 Wi-Fi 定位扫描最小间隔就是 300 秒，
-                              // 90 秒重建一次等于不停催系统扫描，会被限流得更久；放到 5 分钟再看是否真死了
-var GPS_RETRY_MIN_MS=3000;    // 重建订阅的最小间隔
-var GPS_RETRY_MAX_MS=30000;   // 退避上限
+ * - 订阅仍需看门狗：Safari 会静默销毁订阅且 watchId 不变非空，所以按「坐标新鲜度」而不是
+ *   「订阅是否存在」来判断，见下面的 gpsSupervise / gpsLastFixTs。 */
+var gpsRetryTimer=0, gpsFailStreak=0, gpsState="idle", gpsLastErr=null;
+var gpsWaitStartTs=0;         // 「还没有活坐标」这一轮的开始时间，用于显示已等待秒数
+var GPS_WAIT_FIRST_MS=180000; // 从未拿到活坐标时的最长等待：一轮 Wi-Fi 扫描 30~40 秒，等 3 分钟再重建
+var GPS_STALE_MS=660000;      // 已有活坐标但 11 分钟没有更新 → 认定订阅已被系统销毁（最小扫描间隔是 300 秒）
+var GPS_RECREATE_GAP_MS=60000;// 两次重建订阅的最小间隔，随失败次数指数退避到 300 秒，避免把自己限流
+var GPS_RETRY_MIN_MS=3000;    // （保留）成功后的重试基准
 var GPS_DENY_RETRY_MS=300000; // 权限被拒后的重试间隔（改系统设置才会变，别频繁打扰）
 var GPS_WATCH_TIMEOUT_MS=15000; // watchPosition 的单次超时：不能给 0（WebKit 会把 0 当成立即超时）
+
+/* —— 活坐标 / 新鲜度（这是「每天只有第一次能定位」的真正病根）——
+ * 实测事实：
+ * 1) Safari(macOS) 的 watchPosition 订阅活不长：页面切后台、系统休眠、或首轮授权结束后，
+ *    WebKit 会静默销毁订阅，而 JS 里的 watchId 仍然非 null —— 所有「订阅还在」的判断全部失效；
+ * 2) 订阅被销毁后 Safari 既不上报错误也不给新位置，页面就一直停在上一次的坐标上；
+ * 3) 只有 clearWatch + 重新 watchPosition（并且 maximumAge=0）才会重新触发一轮 CoreLocation 解算；
+ * 4) 旧实现里看门狗写成 `if(gpsLat!==null) return`，一旦定位成功过就永久不再重建，
+ *    再叠加 localStorage 里的旧坐标没有任何有效期，结果是：首轮成功 → 之后永远显示那一次的值，
+ *    直到清空网站数据（localStorage）才「恢复」，所以表现为「每天第一次能定位」。
+ * 因此这里记录 gpsLastFixTs（最后一次「系统真正给过坐标」的时间，不含 localStorage 垫底），
+ * 由常驻的 gpsSupervise 每秒巡检，按新鲜度自动重建订阅。 */
+var gpsLastFixTs=0;           // 本次会话最后一次真实系统定位的时间，0 = 目前只有垫底/没有坐标
+var gpsRecreateAt=0;          // 上次重建订阅的时间（限流用）
+var gpsTickTs=0;              // 上一次巡检时间，用来识别主线程被挂起（休眠/切后台）
+var gpsCachedFixAt=0;         // 上次「系统只给旧缓存、被迫重新解算」的时间
+var GPS_CACHED_MIN_MS=300000; // 判定"这坐标是系统旧缓存"的门槛，也正好是 macOS 的最小扫描间隔
 
 function gpsMobile(){ return (navigator.maxTouchPoints||0) > 1; }
 /* 网站级定位授权状态（granted/prompt/denied）：
@@ -1141,7 +1160,6 @@ function gpsRenderStatus(){
   var t=gpsStatusText(); if(t!==null) el.textContent=t;
 }
 function gpsStopAll(){
-  if(gpsShotTimer){ clearTimeout(gpsShotTimer); gpsShotTimer=0; }
   if(gpsWatchId!==null){ try{ navigator.geolocation.clearWatch(gpsWatchId); }catch(e){} gpsWatchId=null; }
 }
 function gpsClearRetry(){ if(gpsRetryTimer){ clearTimeout(gpsRetryTimer); gpsRetryTimer=0; } }
@@ -1150,75 +1168,141 @@ function gpsOnFix(pos){
   var moved = gpsLat!==null && gpsDistanceM(lat,lon,gpsLat,gpsLon) > 20;
   gpsLat=lat; gpsLon=lon;
   var had = gpsState==="ok";
-  gpsState="ok"; gpsLastErr=null; gpsFailStreak=0; gpsNextRetryMs=GPS_RETRY_MIN_MS;
+  gpsState="ok"; gpsLastErr=null; gpsFailStreak=0;
   gpsWaitStartTs=0; gpsCacheTs=0;
+  /* pos.timestamp 才是「这个坐标是什么时候解算出来的」：maximumAge 允许直接吃系统缓存，
+   * 冷启动秒出结果的那次坐标可能已经是几分钟前的。用它而不是 Date.now()，
+   * 旧坐标会被 gpsSupervise 判成过期并主动重建，不会像以前那样一直假装是最新的。 */
+  var now=Date.now(), pt=(pos && pos.timestamp) || 0;
+  var fixAge = (pt>0 && pt<=now+60000) ? (now-pt) : 0;
+  gpsLastFixTs = fixAge ? pt : now;
+  if(fixAge > 0){
+    /* 关键自愈步骤：系统经常把同一条老缓存反复交回来（Safari 里表现就是"坐标一直是那一次的"）。
+     * 一旦发现拿到的是 ≥5 分钟的旧解算结果，就主动 clearWatch 重挂一次并强制 maximumAge=0，
+     * 逼 CoreLocation 真正重新扫描。退避 5 分钟（等于系统的最小扫描间隔），不会触发限流。 */
+    if(!gpsCachedFixAt || now-gpsCachedFixAt >= GPS_CACHED_MIN_MS){
+      gpsCachedFixAt = now;
+      // 先落盘/渲染这次（可能是旧的）坐标，再重建订阅，避免重建过程中抬头空一下
+      saveLastFix(); renderGpsLoc(currentAddress || ""); refreshGpsAddress();
+      gpsRecreateWatch("cached-fix", true, true);   // 内部会 clearWatch 再以 maximumAge=0 重挂
+      gpsDiag("fix", null);
+      return;
+    }
+  } else {
+    gpsCachedFixAt = 0;                  // 拿到真正的新解算结果：清零退避
+  }
+  gpsRecreateAt=0;                     // 成功的这一轮把重建限流清零
   saveLastFix();
-  if(gpsShotTimer){ clearTimeout(gpsShotTimer); gpsShotTimer=0; }
   gpsClearRetry();
   renderGpsLoc(currentAddress || "");
   refreshGpsAddress();                 // 拿到坐标立刻解析地址，不必等 1 秒轮询
   if(moved && had) lastAddrLat=null;   // 明显移动了：下次解析不走「200m 内复用」捷径
-  gpsStartWatch();                     // 有了坐标再挂持续更新（它的报错不再影响显示）
+  gpsStartWatch();                     // 订阅还在就是空操作；不在了立刻补挂
   gpsDiag("fix", null);
 }
 /* 常驻订阅：首次定位也走 watchPosition（不等到有坐标才挂）。
  * timeout 必须给正数：WebKit（Safari / iOS Safari）把 0 解释成"立即超时"，
  * 请求发出后马上以 code=3 失败（Chrome 则把 0 当"不超时"，所以只有 Chrome 正常）。
  * 15 秒只影响错误回调时机，订阅本身不会因超时被撤销，桌面端仍能等到 Wi-Fi 解算结果。
- * maximumAge=300000 让系统缓存的位置能立刻返回（冷启动时靠它秒出结果）。 */
-function gpsStartWatch(){
-  if(gpsWatchId!==null || !navigator.geolocation) return;
+ * fresh=true 时 maximumAge=0：重建订阅必须逼系统重新解算，
+ * 否则永远读回同一条旧系统缓存，"重建"看起来发生了、坐标却一直是老的。 */
+function gpsStartWatch(opts){
+  opts = opts || {};
+  if(gpsWatchId!==null || gpsFixedCoords || !navigator.geolocation) return;
   // 桌面（macOS 无 GPS 硬件）低精度即 Wi-Fi 定位；移动端才要高精度
   var high = gpsMobile() && gpsFailStreak===0 && gpsLat===null;
+  var maxAge = opts.fresh ? 0 : 300000;
   try{
     gpsWatchId = navigator.geolocation.watchPosition(gpsOnFix, gpsOnWatchError,
-      { enableHighAccuracy:high, maximumAge:300000, timeout:GPS_WATCH_TIMEOUT_MS });
+      { enableHighAccuracy:high, maximumAge:maxAge, timeout:GPS_WATCH_TIMEOUT_MS });
   }catch(e){ gpsWatchId=null; }
-  gpsArmStallTimer();
 }
-/* 看门狗：订阅还在但一直没有结果（Safari 常见"既不成功也不报错"）→ 90 秒后重建订阅。
- * 90 秒 ≫ 一轮 Wi-Fi 扫描（30~40 秒），所以重建不会把正在进行的扫描打断。 */
-function gpsArmStallTimer(){
-  if(gpsShotTimer || gpsLat!==null) return;
-  gpsShotTimer = setTimeout(function(){
-    gpsShotTimer=0;
-    if(gpsLat!==null) return;
-    gpsRecreateWatch("stall");
-  }, GPS_STALL_MS);
-}
-/* 重建订阅（会重新触发一轮 Wi-Fi 扫描）：只在"90 秒仍无结果"或权限被拒后调用。
- * 一次 code=2 绝不撤订阅，否则又回到订阅只活十几毫秒、永远等不到解算结果的老问题。 */
-function gpsRecreateWatch(reason){
-  if(gpsLat!==null) return;
+/* 重建订阅（会重新触发一轮 Wi-Fi 扫描）。
+ * 与旧实现的区别：不再有 `if(gpsLat!==null) return` —— 那正是「定位成功过一次之后就再也修不好」的原因。
+ * 重建节流按失败次数指数退避（60s → 120s → 240s → 300s），上限就是 macOS 的最小扫描间隔，
+ * 既保证订阅真死时能在 1 分钟内自愈，又不会把系统定位服务逼到限流。 */
+function gpsRecreateWatch(reason, fresh, bypassGap){
+  if(gpsFixedCoords || !navigator.geolocation) return;
+  var now=Date.now();
+  var gap=Math.min(GPS_RECREATE_GAP_MS*Math.pow(2, Math.min(gpsFailStreak,3)), 300000);
+  if(!bypassGap && gpsRecreateAt && now-gpsRecreateAt < gap) return;   // 还在退避窗口里
+  gpsRecreateAt=now;
   gpsStopAll();
   gpsFailStreak++;
-  gpsState="retrying"; gpsRenderStatus();
+  if(gpsLastFixTs===0) gpsState="retrying";
+  if(!gpsWaitStartTs) gpsWaitStartTs=now;                // 重新计时，状态栏的「已等待 N 秒」不再永远停在 0
+  gpsRenderStatus();
   gpsDiag("err", { code:3, message:"无定位结果（"+(reason||"retry")+"）" });
-  gpsStartWatch();
+  gpsStartWatch({ fresh: fresh!==false });
 }
+/* 新鲜度巡检：每秒跑一次（挂在 updateGpsDisplay 的 1 秒定时器上）。
+ * 订阅"还在"这件事从来不可信，只有「最近到底有没有新坐标」可信。 */
+function gpsSupervise(){
+  if(gpsFixedCoords || !navigator.geolocation) return;
+  var now=Date.now();
+  // 主线程被挂起过（合盖休眠 / 标签页被冻结）：WebKit 的位置订阅基本已经没了，直接重建
+  var jumped = gpsTickTs>0 && (now-gpsTickTs) > 90000;
+  gpsTickTs=now;
+  if(gpsLastFixTs===0){                    // 还没有活坐标（可能连垫底坐标都没有）
+    if(gpsWatchId===null){ gpsStartWatch(); return; }
+    var waited = gpsWaitStartTs ? now-gpsWaitStartTs : 0;
+    if(jumped || waited>GPS_WAIT_FIRST_MS) gpsRecreateWatch(jumped?"resume":"wait", true);
+    return;
+  }
+  if(gpsWatchId===null){ gpsStartWatch({ fresh:true }); return; }
+  var age = now-gpsLastFixTs;
+  if(age>GPS_STALE_MS || (jumped && age>120000)) gpsRecreateWatch(age>GPS_STALE_MS?"stale":"resume", true);
+  renderGpsLoc(currentAddress || "");      // 抬头上的「X 分钟前 / 未更新」实时跟着走
+}
+/* 系统层「订阅已死」的入口：切回前台、从 bfcache 恢复、网络恢复、唤醒。
+ * Safari 在这几种情况下会销毁/冻结位置订阅且不报错，必须主动重挂。 */
+(function(){
+  function gpsWake(why){
+    if(gpsFixedCoords || !navigator.geolocation) return;
+    gpsTickTs=Date.now();                  // 先清掉 jumped 标记，避免刚回前台就被判休眠
+    gpsRecreateWatch("wake:"+why, true);
+  }
+  document.addEventListener("visibilitychange", function(){
+    if(document.visibilityState!=="visible") return;
+    if(gpsLastFixTs===0 || Date.now()-gpsLastFixTs > 120000) gpsWake("visible");
+    else gpsRenderStatus();
+  });
+  window.addEventListener("pageshow", function(e){ if(e && e.persisted) gpsWake("pageshow"); });
+  window.addEventListener("online", function(){ if(gpsLastFixTs===0) gpsWake("online"); });
+  window.addEventListener("focus", function(){
+    // 从休眠唤醒时焦点会回来一次，但不算可靠信号，只做一次新鲜度检查
+    if(gpsLastFixTs>0 && Date.now()-gpsLastFixTs > 120000) gpsWake("focus");
+  });
+})();
 function gpsScheduleRetry(ms){
-  if(gpsRetryTimer || gpsLat!==null) return;
-  gpsRetryTimer = setTimeout(function(){ gpsRetryTimer=0; if(gpsLat===null) gpsRecreateWatch("retry"); }, ms);
+  if(gpsRetryTimer || gpsLastFixTs!==0) return;
+  gpsRetryTimer = setTimeout(function(){ gpsRetryTimer=0; gpsRecreateWatch("retry", true); }, ms);
 }
 function gpsOnWatchError(err){
   gpsLastErr={ code:(err&&err.code)||2, message:err&&err.message };
   console.warn("GPS失败 code=", gpsLastErr.code, gpsLastErr.message);
   // 把站点授权状态一起带上：日志里一眼能区分"站点没授权"和"系统/WebKit 不给位置"
   gpsDiag("err", { code:gpsLastErr.code, message:(gpsLastErr.message||"") + " [perm=" + gpsPermState + "/loc=" + gpsState + "]" });
-  if(gpsLat!==null) return;            // 已有坐标：这次没更新上，无所谓的
   if(gpsLastErr.code===1){
-    gpsState="denied"; gpsRenderStatus();
+    gpsState="denied"; gpsRenderStatus();   // 不覆盖 gpsPermState：诊断日志里要保留浏览器自己报的授权状态
     gpsScheduleRetry(GPS_DENY_RETRY_MS);
     return;
   }
-  // code=2/3：只是这一轮没算出结果。订阅原样保留，交给 90 秒看门狗决定是否重建
+  /* code=2/3 只是这一轮没算出结果，订阅原样保留 —— 但也不再是"无所谓的"：
+   * 订阅可能已经死了，交给 gpsSupervise 按新鲜度决定是否重建。 */
   gpsFailStreak++;
-  gpsState="retrying"; gpsRenderStatus();
+  if(gpsLastFixTs===0) gpsState="retrying";
+  gpsRenderStatus();
 }
 function startGps(force){
   if(!navigator.geolocation){ gpsLastErr={code:2,message:"浏览器不支持定位"}; gpsState="failed"; gpsRenderStatus(); return; }
   gpsQueryPermission();
-  if(force){ gpsStopAll(); gpsClearRetry(); gpsFailStreak=0; gpsLastErr=null; gpsWaitStartTs=Date.now(); }
+  if(force){
+    gpsStopAll(); gpsClearRetry(); gpsFailStreak=0; gpsLastErr=null;
+    gpsWaitStartTs=Date.now(); gpsRecreateAt=0; gpsTickTs=Date.now();
+    gpsStartWatch({ fresh:true });     // 手动重试一定要活坐标，不吃系统旧缓存
+    return;
+  }
   // 已有坐标、但订阅掉了（切后台/休眠后常见）：直接重建订阅，别重置已有位置
   if(gpsLat!==null){ gpsStartWatch(); return; }
   gpsState="locating"; gpsRenderStatus();
@@ -1280,6 +1364,7 @@ async function resolveAddress(lat,lon){
  * 避免每次刷新都去催系统定位（macOS 的 Wi-Fi 定位扫描有 5 分钟限流）。
  */
 var gpsFp="", gpsCacheTs=0;
+var GPS_CACHE_MAX_AGE_MS=30*60*1000;   // 垫底坐标最长沿用 30 分钟，过期就重新定位，不再无限期复用
 function gpsFpCalc(client){
   var tz="";
   try{ tz=Intl.DateTimeFormat().resolvedOptions().timeZone||""; }catch(e){}
@@ -1302,8 +1387,14 @@ function restoreLastFix(){
   try{
     var o=JSON.parse(localStorage.getItem("qs_last_fix")||"null");
     if(!o || !isFinite(o.lat) || !isFinite(o.lon)) return false;
+    var ts=o.ts||0;
+    /* 有效期：旧实现是"永久有效"，于是只要有历史坐标，刷新后先垫上一条昨天的坐标，
+     * 而更新它的后台订阅早就死了 —— 用户看到的就是"定位不对、清缓存才恢复"。
+     * 超过 30 分钟就不再当"上次定位"用，宁可先显示"定位中"。 */
+    if(!ts || Date.now()-ts > GPS_CACHE_MAX_AGE_MS) return false;
     if(gpsFp && o.fp && o.fp!==gpsFp) return false;   // 换了浏览器/网络：不复用，重新定位
-    gpsLat=o.lat; gpsLon=o.lon; gpsCacheTs=o.ts||0; gpsState="cached";
+    gpsLat=o.lat; gpsLon=o.lon; gpsCacheTs=ts; gpsState="cached";
+    gpsLastFixTs=0;                                   // 明确：这不是本次会话拿到的活坐标
     if(o.addr){ currentAddress=o.addr; lastAddrLat=o.lat; lastAddrLon=o.lon; }
     return true;
   }catch(e){ return false; }
@@ -1311,6 +1402,13 @@ function restoreLastFix(){
 function ageText(ts){
   var m=Math.round((Date.now()-ts)/60000);
   return m<1 ? "刚刚" : (m+" 分钟前");
+}
+/* 活坐标的年龄：秒级/分钟级都用中文说清楚，抬头要能看出"这个值到底新不新" */
+function gpsAgeText(ts){
+  var s=Math.round((Date.now()-ts)/1000);
+  if(s<60) return "刚刚";
+  if(s<3600) return Math.round(s/60)+" 分钟前";
+  return (s/3600).toFixed(1).replace(/\.0$/,"")+" 小时前";
 }
 
 /* 两点间距离（米）：用于判断是否还在同一地点 */
@@ -1326,8 +1424,17 @@ function renderGpsLoc(addr){
   if(!logLoc) return;
   // 坐标可能暂时为空（定位被重置/异步解析返回时已无坐标）：只显示地址，别抛 toFixed of null
   if(gpsLat==null || gpsLon==null){ if(addr) logLoc.textContent=addr; return; }
-  var tail = gpsFixedCoords ? "　〔固定坐标〕" : "";
-  if(!tail && gpsState==="cached" && gpsCacheTs) tail = "　〔上次定位 "+ageText(gpsCacheTs)+"，后台校准中〕";
+  var tail = "";
+  if(gpsFixedCoords){
+    tail = "　〔固定坐标〕";
+  }else if(gpsLastFixTs===0){
+    // 只有 localStorage 垫底的坐标：说清楚它是旧的、正在重新定位，不假装是当前值
+    tail = "　〔上次定位"+(gpsCacheTs?" "+ageText(gpsCacheTs):"（时间未知）")+"，重新定位中〕";
+  }else{
+    var age = Date.now()-gpsLastFixTs;
+    if(age > GPS_STALE_MS)          tail = "　〔坐标已 "+gpsAgeText(gpsLastFixTs)+"未更新，正在重连定位〕";
+    else if(age > 120000)           tail = "　〔"+gpsAgeText(gpsLastFixTs)+"〕";
+  }
   logLoc.textContent = (addr
     ? (addr+"（"+gpsLat.toFixed(5)+", "+gpsLon.toFixed(5)+"）")
     : (gpsLat.toFixed(5)+", "+gpsLon.toFixed(5))) + tail;
@@ -1373,6 +1480,8 @@ async function refreshGpsAddress(){
   }finally{ addrLoading=false; }
 }
 function updateGpsDisplay(){
+  // 先巡检：订阅"还在"不可信，只有"最近有没有新坐标"可信（见 gpsSupervise 注释）
+  gpsSupervise();
   // GPS 定位成功后启动地址解析定时器（结果显示在日志区上方，失败会自动重试直到成功）
   if(gpsLat!==null && gpsLon!==null && !gpsAddrTimer){
     gpsAddrTimer=setInterval(refreshGpsAddress,10000);
@@ -1469,14 +1578,19 @@ function pickVideoMime(){
 function beginSegment(stream){
   var mime = pickVideoMime();
   videoChunks = [];
+  /* 段号与真实起止时刻在「开录 / 停止」那一刻固定下来。
+   * 旧实现用 sessionStartTs + i*SEGMENT_MS 推算分片时间：每段 onstop 里都要 await 上传，
+   * 所以"30 秒"的分片实际是 30 秒 + 上传耗时，误差逐段累积（跑一整夜能偏出几十分钟）。
+   * 结果是回看页的分片时间、以及合并 MP4 左上角的时间水印，都整体落后于真实录制时刻。 */
+  var myIndex = segIndex++;
+  var segStartMs = Date.now();
   videoRecorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 2500000 });
   videoRecorder.ondataavailable = function(e){ if(e.data && e.data.size>0) videoChunks.push(e.data); };
   videoRecorder.onerror = function(e){ toast("录像错误："+((e.error&&e.error.message)||e.message||"")); };
   videoRecorder.onstop = async function(){
     if(videoChunks.length){
       var blob = new Blob(videoChunks, {type: videoRecorder.mimeType || mime});
-      var i = segIndex++;
-      await uploadSegment(blob, i);   // 等待本段上传完再续/收尾，保证数据完整
+      await uploadSegment(blob, myIndex, segStartMs, Date.now());   // 等待本段上传完再续/收尾，保证数据完整
     }
     if(recording){ beginSegment(stream); }
     else { await doFinalize(); }       // 停止后：最后一段上传完才写元数据
@@ -1484,9 +1598,10 @@ function beginSegment(stream){
   videoRecorder.start();  // 不用时间片；stop() 产出完整独立文件
 }
 
-async function uploadSegment(blob, i){
-  var segStartMs = sessionStartTs + i*SEGMENT_MS;
-  var segEndMs = segStartMs + SEGMENT_MS;
+async function uploadSegment(blob, i, startMs, endMs){
+  // 用真实起止时刻；只有调用方没给（旧调用路径）时才退回"会话开始+序号×段长"的估算
+  var segStartMs = startMs || (sessionStartTs + i*SEGMENT_MS);
+  var segEndMs = endMs || (segStartMs + SEGMENT_MS);
   var segStartStr = formatToFile(segStartMs);
   var segEndStr = formatToFile(segEndMs);
   // 上传加超时：旧实现只有一个裸 fetch，服务端/网络一旦挂住，
@@ -1706,13 +1821,13 @@ function renderLog(){
   $("logCnt").textContent=logArr.length+" 条";
   var b=$("logBody");
   b.innerHTML="";
-  if(!logArr.length){ b.innerHTML='<tr><td colspan="6" class="empty">尚无记录。</td></tr>'; return; }
+  if(!logArr.length){ b.innerHTML='<tr><td colspan="7" class="empty">尚无记录。</td></tr>'; return; }
   var frag=document.createDocumentFragment();
   var n=Math.min(logArr.length, LOG_MAX_RENDER);
   for(var i=0;i<n;i++) frag.appendChild(buildLogRow(logArr[i]));
   if(logArr.length>n){
     var foot=document.createElement("tr");
-    foot.innerHTML='<td colspan="6" class="empty">仅显示最近 '+n+' 条（共 '+logArr.length+
+    foot.innerHTML='<td colspan="7" class="empty">仅显示最近 '+n+' 条（共 '+logArr.length+
       ' 条，导出 HTML 报告含全部记录）</td>';
     frag.appendChild(foot);
   }
@@ -1816,7 +1931,7 @@ async function exportHtmlReport(){
     var au = (rec.audio && /^(\/|https?:)/.test(rec.audio)) ? rec.audio : "";
     if(au && au.charAt(0)==="/") au = (location.origin||"") + au;   // 导出文件可能在别处打开，补全绝对地址
     var audioHtml = au
-      ? `<audio controls preload="none" style="height:28px;max-width:240px;" src="${au}">不支持播放</audio><br><button class="au-ico" title="5倍音量播放" onclick="playBoostAudio('${au}','${r.dur||""}')">🔊</button><button class="au-ico" title="降噪清晰播放" onclick="playClearAudio('${au}','${r.dur||""}')">✨</button>`
+      ? `<audio controls preload="none" style="height:28px;max-width:240px;" src="${au}">不支持播放</audio><br><button class="au-ico" title="5倍音量播放" onclick="playBoostAudio('${au}','${rec.durationSec||""}')">🔊</button><button class="au-ico" title="降噪清晰播放" onclick="playClearAudio('${au}','${rec.durationSec||""}')">✨</button>`
       : '<span style="color:#888">无录音片段</span>';
     var locTip = rec.address ? (rec.address+"（"+rec.lat+", "+rec.lon+"）") : ((rec.lat!=null?rec.lat:"--")+", "+(rec.lon!=null?rec.lon:"--"));
     rows += `<tr style="border-bottom:#ccc 1px solid;">
@@ -2019,10 +2134,13 @@ document.addEventListener("keydown", _onFirstInteraction);
   if(!bar) return;
   bar.style.cursor="pointer";
   bar.addEventListener("click", function(){
-    if(gpsLat!==null) return;              // 已有定位，点也没意义
+    if(gpsFixedCoords) return;                       // 固定坐标模式：点了也没有意义
+    // 只有「坐标已经过期」才需要手动重连；旧实现是只要有坐标就 return，导致旧坐标根本点不动
+    var fresh = gpsLastFixTs>0 && (Date.now()-gpsLastFixTs) <= GPS_STALE_MS;
+    if(fresh) return;
     gpsFailStreak=0; gpsLastErr=null; gpsState="locating";
     gpsRenderStatus();
-    startGps(true);                        // startGps(force) 内部会撤掉旧的请求与重试定时器
+    startGps(true);                        // startGps(force) 内部会撤掉旧订阅/重试定时器，并强制拿活坐标
   });
 })();
 
