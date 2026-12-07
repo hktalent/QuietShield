@@ -444,12 +444,21 @@ def save_record_audio(name, data_url, mime, clip_start_ms=None, clip_end_ms=None
     ext = _audio_ext(mime)
     fname, n = f"{base}.{ext}", 1
     with _io_lock:
-        while os.path.exists(os.path.join(AUDIO_DIR, fname)):  # 同一秒多条时加序号
+        # 同一秒多条时加序号；但"同一条记录重传"（客户端重试/服务端重启后补发）必须命中同一文件，
+        # 否则每重试一次就多留一个音频文件，数据库里的 URL 还会被换成新别名。
+        while os.path.exists(os.path.join(AUDIO_DIR, fname)):
+            _exist = os.path.join(AUDIO_DIR, fname)
+            try:
+                if os.path.getsize(_exist) == len(raw):
+                    break                      # 大小一致，视为同一份样本，直接复用
+            except OSError:
+                pass
             n += 1
             fname = f"{base}_{n}.{ext}"
         path = os.path.join(AUDIO_DIR, fname)
-        with open(path, "wb") as f:
-            f.write(raw)
+        if not os.path.exists(path) or os.path.getsize(path) != len(raw):
+            with open(path, "wb") as f:
+                f.write(raw)
     # 先归一化重封装（把 WebM 时长写进文件头，Safari 才能正常播放/拖动短样本）
     if not normalize_audio_inplace(path):
         print(f"[音频] 归一化失败，保留原文件: {fname}")
@@ -543,6 +552,27 @@ def probe_duration_sec(path):
         return float(o) if o and o != "N/A" else None
     except Exception:
         return None
+
+
+def cleanup_stale_norm_files():
+    """清理被强杀打断留下的 *.norm.* 中间文件（ffmpeg 重封装时被杀就会残留，
+    一个 60 秒样本残留约 0.7MB，长期会白占磁盘）。"""
+    removed = 0
+    try:
+        for fn in os.listdir(AUDIO_DIR):
+            if ".norm." not in fn:
+                continue
+            full = os.path.join(AUDIO_DIR, fn)
+            try:
+                if time.time() - os.path.getmtime(full) > 3600:
+                    os.remove(full)
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    if removed:
+        print(f"[音频] 清理残留中间文件 {removed} 个")
 
 
 def normalize_audio_inplace(path):
@@ -3371,13 +3401,12 @@ class MyHandler(SimpleHTTPRequestHandler):
         if _is_early(record):
             self._ensure_log_shell(get_early_morning_log_filename(tag, date), date, True, loc_line, tag)
 
-        self.send_response(200)
-        self._set_cors()
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        resp = json.dumps({"ok": True, "audio": audio_url,
-                           "logfile": os.path.basename(daily_path)}, ensure_ascii=False)
-        self.wfile.write(resp.encode("utf-8"))
+        out = {"ok": True, "audio": audio_url, "logfile": os.path.basename(daily_path)}
+        # 有样本却没落盘（解码失败 / 超过 16MB / 写盘失败）时明确告诉前端，
+        # 否则前端只看到 audio="" 就把整条标成"上传失败"，排查时分不清是网络还是样本。
+        if audio_raw and not audio_url:
+            out["audioErr"] = "样本未能保存（解码失败或超过大小上限）"
+        self._send_json(out)
 
     def _handle_log_delete(self, parsed):
         """删除日志记录，POST /api/log/del
@@ -3740,6 +3769,7 @@ if __name__ == "__main__":
     adopt_orphan_records(admin_uid)   # 需求：现有录音数据全部归属管理员
     refresh_tag_shells()        # 按标签补齐每天独立日志页（每个标签日常 + 凌晨）
     refresh_shell_assets()      # 日志页 CSS/JS 加版本号，避免浏览器用旧脚本串标签
+    cleanup_stale_norm_files()  # 清理上次被杀时残留的 *.norm.* 中间文件
     refresh_shell_markup()      # 日志页升级为带「当日波形 + 用户条」的新外壳
     refresh_shell_locations()   # 日志页抬头位置：从数据库回填（无定位显示 —）
     print(f'HTTPS server running on https://{ADDR[0]}:{ADDR[1]}（本机可访问 / 局域网可用）')

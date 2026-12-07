@@ -29,6 +29,14 @@ CF_CONTAINER="51pwn-cloudflared"
 LOG_FILE="$HOME/Library/Logs/QuietShield/guard.log"
 INTERVAL="${INTERVAL:-60}"
 STACK_INTERVAL="${STACK_INTERVAL:-120}"
+# 启动宽限：Server.py 起进程 + 加载证书 + 建表 + 刷新 100 多个日志页外壳约 5~15 秒，
+# 旧版 monitor 起来第一拍就探测，必然 000000，然后立刻 kill —— 自己把自己打死。
+GRACE="${GRACE:-25}"
+# 栈自愈开关：startAllSs.sh 会重启整套服务（含把 8808 上的 Server.py 杀掉，日志里 code=143），
+# 一次公网 502 就触发，代价是几十秒服务不可用 + 正在上传的噪声记录全丢。默认关闭。
+QS_STACK_HEAL="${QS_STACK_HEAL:-0}"
+# 公网连续异常多少次才重启 cloudflared 容器（只重启容器，不动 Server.py）
+PUBLIC_HEAL_AFTER="${PUBLIC_HEAL_AFTER:-5}"
 
 if [ -n "${QS_PYTHON:-}" ]; then
     PY="$QS_PYTHON"
@@ -101,6 +109,10 @@ supervise_server() {
 }
 
 supervise_stack() {
+    if [ "$QS_STACK_HEAL" != "1" ]; then
+        log "栈自愈已关闭（QS_STACK_HEAL=1 可开启）：startAllSs.sh 重启整套服务时会杀掉 8808 上的 Server.py，导致上传中断"
+        return 0
+    fi
     cd "$STACK_DIR" || { log "目录不存在: $STACK_DIR"; return 1; }
     while :; do
         if ! sh "$START_ALL" check >/dev/null 2>&1; then
@@ -209,25 +221,46 @@ cmd_check() {
 }
 
 cmd_monitor() {
-    log "监测启动（间隔 ${INTERVAL}s），日志: $LOG_FILE"
+    log "监测启动（间隔 ${INTERVAL}s，启动宽限 ${GRACE}s），日志: $LOG_FILE"
+    sleep "$GRACE"          # 宽限期内一律不判定，避免把「正在启动」当「已挂掉」
+
+    local code pcode pid pfail=0
     while :; do
-        local code pcode pid
         code=$(local_code)
-        pcode=$(public_code)
+
+        # 单次失败不算数：再给两次机会（各隔 3 秒）。ffmpeg 裁剪、导出证据包时会短暂变慢，
+        # 旧逻辑一拍不成就 kill，正在上传的噪声记录正好被切断 → 前端报「上传失败」。
+        if ! is_ok_code "$code"; then
+            local i=0
+            while [ "$i" -lt 2 ]; do
+                sleep 3
+                code=$(local_code)
+                is_ok_code "$code" && break
+                i=$((i + 1))
+            done
+        fi
 
         if ! is_ok_code "$code"; then
-            log "本地异常 code=${code}，重启 Server.py"
+            log "本地连续异常 code=${code}，重启 Server.py"
             pid=$(port_pid)
             [ -n "$pid" ] && kill "$pid" 2>/dev/null
-            ! session_exists && ensure_session
+            sleep 3
+            session_exists || ensure_session
         fi
 
+        pcode=$(public_code)
         if ! is_ok_code "$pcode"; then
-            log "公网异常 code=${pcode}，执行 startAllSs.sh 自愈"
-            sh "$START_ALL" 2>&1 | tail -n 15
-        fi
-
-        if is_ok_code "$code" && is_ok_code "$pcode"; then
+            # 公网经 cloudflared，502/503 是常态抖动。旧版直接跑 startAllSs.sh，
+            # 那玩意儿会把整套服务重启（Server.py code=143），代价远大于收益。
+            pfail=$((pfail + 1))
+            log "公网异常 code=${pcode}（连续 ${pfail} 次；只记录，不重启本地服务）"
+            if [ "$pfail" -ge "$PUBLIC_HEAL_AFTER" ] && cf_running; then
+                log "公网连续异常，重启 cloudflared 容器 ${CF_CONTAINER}（不动 Server.py）"
+                docker restart "$CF_CONTAINER" >/dev/null 2>&1
+                pfail=0
+            fi
+        else
+            pfail=0
             log "ok local=${code} public=${pcode}"
         fi
         sleep "$INTERVAL"

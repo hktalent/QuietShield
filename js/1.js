@@ -465,12 +465,15 @@ function probeLan(d){
 // 后台噪声日志推送（含设备ID，无磁/振）；成功时返回服务端落盘后的音频 URL（如 /audio/xxx.webm），失败返回空串
 const LOG_API_URL = "/api/log";
 async function pushLogToServer(record){
-  /* 重试一次：网络/服务端抖动（公网经 cloudflared）时单次失败就整条丢样本太亏。
-   * 服务端 records.ts 是主键且 INSERT OR REPLACE，重发不会产生重复记录，可安全重试。
-   * 同时加 60 秒超时，避免连接被挂死占住浏览器连接池。 */
+  /* 服务端自愈/重启时会有一小段（3~15 秒）完全不可用，旧实现只重试 2 次、间隔 2 秒，
+   * 正好落在这个窗口里的记录就被判"上传失败"永久留在本地。改成 3 次退避（2s/6s/15s），
+   * 仍失败则由调用方放进重试队列。
+   * 服务端 records.ts 是主键且 INSERT OR REPLACE，同一条重发不会产生重复记录。 */
   record.deviceId = record.deviceId || (deviceId || "unknown");
   var body = JSON.stringify(record);
-  for(var attempt = 0; attempt < 2; attempt++){
+  var delays = [2000, 6000, 15000];
+  var lastErr = "";
+  for(var attempt = 0; attempt < 3; attempt++){
     try{
       var ctrl = window.AbortController ? new AbortController() : null;
       var tm = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, 60000) : null;
@@ -479,15 +482,66 @@ async function pushLogToServer(record){
         body: body, signal: ctrl ? ctrl.signal : undefined
       });
       if(tm) clearTimeout(tm);
-      if(!resp.ok) throw new Error("HTTP status: "+resp.status);
+      if(!resp.ok){
+        var e2 = new Error("HTTP status: "+resp.status);
+        /* 4xx（除 408/429）是确定性错误：重发也不会变好，直接放弃，别在队列里空转 */
+        if(resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) e2.permanent = true;
+        throw e2;
+      }
       var data = await resp.json().catch(function(){ return {}; });
-      return (data && data.ok) ? (data.audio || "") : "";
+      if(data && data.ok){
+        if(data.audioErr) console.warn("服务端未保存样本（记录已入库）:", data.audioErr);
+        return data.audio || "";
+      }
+      throw new Error("服务端拒绝: " + ((data && data.err) || "unknown"));
     }catch(err){
+      lastErr = (err && err.message) || String(err);
       console.warn("推送日志失败（第"+(attempt+1)+"次）", err);
-      if(attempt === 0) await new Promise(function(r){ setTimeout(r, 2000); });
+      if(err && err.permanent) break;
+      if(attempt < 2) await new Promise(function(r){ setTimeout(r, delays[attempt]); });
     }
   }
+  window.qsLastUploadErr = lastErr;
   return "";
+}
+
+/* ---- 上传失败重试队列（内存态）----
+ * 服务端重启、公网 502、断网都会让一次上传失败；只要还有样本，就不能把记录永久标成"上传失败"。
+ * 进队列后每 30 秒重试一次，最多 20 次（≈10 分钟），成功即回填播放地址。
+ * 队列只放内存：页面刷新就丢（样本本身也不会跨刷新保留，保持一致）。 */
+var pendingPushes = [];
+var pendingTimer = null;
+const PUSH_RETRY_MAX = 20;
+
+function scheduleReupload(rec, payload){
+  if(!rec || !payload) return;
+  for(var i=0;i<pendingPushes.length;i++){ if(pendingPushes[i].rec === rec) return; }
+  if(pendingPushes.length >= 20) pendingPushes.shift();
+  pendingPushes.push({ rec: rec, payload: payload, n: 0 });
+  if(!pendingTimer) pendingTimer = setInterval(flushReuploads, 30000);
+}
+
+async function flushReuploads(){
+  if(!pendingPushes.length){
+    if(pendingTimer){ clearInterval(pendingTimer); pendingTimer = null; }
+    return;
+  }
+  if(navigator && navigator.onLine === false) return;
+  var list = pendingPushes.slice();
+  for(var i=0;i<list.length;i++){
+    var it = list[i];
+    it.n++;
+    var url = "";
+    try{ url = await pushLogToServer(it.payload); }catch(e){ url = ""; }
+    var idx = pendingPushes.indexOf(it);
+    if(url){
+      it.rec.audio = url; it.rec._uploadErr = false; it.rec._noAudio = false;
+      if(idx >= 0) pendingPushes.splice(idx, 1);
+      saveLog(); updateLogRowAudio(it.rec);
+    }else if(it.n >= PUSH_RETRY_MAX && idx >= 0){
+      pendingPushes.splice(idx, 1);   // 彻底放弃，保留"上传失败"标记供人工核对
+    }
+  }
 }
 
 // 为本地 logArr 中缺失音频 URL 的记录，按日期从服务端回填（最多最近 14 天）。
@@ -734,7 +788,7 @@ async function closeAndSaveSession(){
     if(logArr.length>300) logArr.length=300;
     saveLog(); prependLogRow(rec);        // 只插入新增这一行，不整表重绘
     // 异步上传：成功回填服务端音频 URL 并就地更新该行；失败标记上传失败
-    pushLogToServer({
+    var upPayload = {
       timeText: fullTimeStr, timeTs: startTs, durationSec: durSec,
       peakDb: peak.toFixed(1), tag: getTag(),
       audioData: audioB64,
@@ -744,10 +798,14 @@ async function closeAndSaveSession(){
       diag: dropSnapshot(),      // 漏记计数一起上报，便于核对"探测到多少、存下多少"
       lat: _lat, lon: _lon,
       address: _addr   // 客户端已转换好的地址，服务端直接写入日志，不再重复解析
-    }).then(function(audioUrl){
+    };
+    pushLogToServer(upPayload).then(function(audioUrl){
       if(audioUrl){ rec.audio = audioUrl; rec._uploadErr = false; rec._noAudio = false; }
       else if(!hasAudio){ rec._uploadErr = false; rec._noAudio = true; }  // 本来就没样本：不算上传失败
-      else { rec._uploadErr = true; dropCount("upErr"); }
+      else {
+        rec._uploadErr = true; dropCount("upErr");
+        scheduleReupload(rec, upPayload);   // 还有样本：进队列继续试，不把这一条永久判死
+      }
       saveLog(); updateLogRowAudio(rec);
     });
   }catch(e){ console.warn("保存噪声记录失败", e); }
