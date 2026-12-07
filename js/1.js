@@ -149,6 +149,12 @@ var noiseFloorDb = 30;
 var floorRiseTs = 0, floorRiseBase = 0;
 // 持续噪声节流：连续被 MAX_SESSION_SEC 硬切后，一段时间内不再重复落样本（电平明显升高时才恢复）
 var sustainedHoldUntilTs = 0, sustainedLevel = 0, maxCutStreak = 0;
+var steadyCutSavedTs = 0;      // 上一条"稳态嗡声"被丢弃的时间
+/* 重新待触发：一段噪声结束/被切掉后，必须等电平真正回到触发线以下（说明间歇到了），
+ * 或者出现 +BURST_RISE_DB 的突起，才允许开下一条。否则同一片持续电平会被反复开记，
+ * 产生一堆"起点在前、内容全是底噪"的长记录。 */
+var needRearm = false;
+var lastTrigLevel = 0, lastReleaseLevel = 0;   // 最近一次判定的触发线/结束线，供 qsState() 诊断
 var noiseFloorSamples = 0;
 var noiseFloorSum = 0;
 var noiseFloorCalSec = 2;   // 背景噪声校准时长(秒)，启动时按小时设置：凌晨 1-6 点 10s、白天 2s
@@ -318,9 +324,15 @@ function computeDb(){
 }
 
 /* ===== 超标会话状态机（仅噪声，已去除磁/振快照） ===== */
-var overSession = { active:false, startTs:0, peakDb:0, avgDb:0 };
-function resetOverSession(){ overSession.active=false; overSession.startTs=0; overSession.peakDb=0; overSession.avgDb=0; if(typeof lastTrigTs !== "undefined") lastTrigTs=0;
-  floorRiseTs=0; floorRiseBase=0; sustainedHoldUntilTs=0; sustainedLevel=0; maxCutStreak=0; }
+var overSession = { active:false, startTs:0, peakDb:0, minDb:0, avgDb:0, baseDb:0, burstTs:0 };
+/* 关键修复：这里绝不能清 sustainedHoldUntilTs / sustainedLevel / maxCutStreak。
+ * 旧实现在这里把它们一起清零，而「60 秒硬切」的节流保护恰好是在 closeAndSaveSession()
+ * 之前设置的 → 下一拍就被抹掉，稳态嗡声于是被无休止地切成每分钟一条
+ * （2026-12-07 MacBook 实测：11:16~11:23 连出 8 条 dur≈60.9s，录音全是底噪）。 */
+function resetOverSession(){ overSession.active=false; overSession.startTs=0; overSession.peakDb=0; overSession.minDb=0; overSession.avgDb=0; overSession.baseDb=0; overSession.burstTs=0; if(typeof lastTrigTs !== "undefined") lastTrigTs=0;
+  floorRiseTs=0; floorRiseBase=0; }
+/* 只在使用者主动重开监测 / 清空日志时解除持续噪声节流 */
+function resetSustainGuard(){ sustainedHoldUntilTs=0; sustainedLevel=0; maxCutStreak=0; steadyCutSavedTs=0; needRearm=false; }
 
 function formatFullTime(ts){
   var d=new Date(ts), p=function(n){return ("0"+n).slice(-2);};
@@ -371,6 +383,18 @@ function dropSnapshot(){
   return o;
 }
 window.qsDropStats = function(){ return dropSnapshot(); };
+/* 现场诊断出口：dB / 本底 / 触发线 / 会话状态 / 是否在等间歇。排查"60 秒背景噪声"这类问题用。 */
+window.qsState = function(){
+  return {
+    db: +(+DB.value).toFixed(1), floor: +(noiseFloorDb||0).toFixed(1), trig: +(+lastTrigLevel).toFixed(1), release: +(+lastReleaseLevel).toFixed(1),
+    active: !!(overSession && overSession.active),
+    start: overSession ? overSession.startTs : 0,
+    peak: overSession ? +(+overSession.peakDb).toFixed(1) : 0,
+    min: overSession ? +(+overSession.minDb).toFixed(1) : 0,
+    burst: overSession ? overSession.burstTs : 0,
+    rearm: needRearm, drop: dropSnapshot(), holdUntil: sustainedHoldUntilTs
+  };
+};
 window.qsDropReset = function(){ for(var k in qsDrop) qsDrop[k]=0; try{ localStorage.removeItem("qs_drop_stats"); }catch(e){} return qsDrop; };
 
 function loadLog(){
@@ -659,12 +683,15 @@ async function closeAndSaveSession(){
   closingSession = true;
   try{
     var startTs = overSession.startTs;
+    // 会话是被底噪撑开、真噪声中途才起来：记录与录音都以突起时刻为起点
+    if(overSession.burstTs && overSession.burstTs > startTs) startTs = overSession.burstTs;
     var peak = overSession.peakDb;
     var nowTs = Date.now();
     // 结束时间取「首次跌回结束线」的时刻（合并窗口内不再切断），超长切段时取当前时刻
     var endTs = fallTs || nowTs;
     var durSec = Math.max(0, (endTs - startTs)/1000).toFixed(1);
     resetOverSession();                        // 同步结束，防重入
+    needRearm = true;                          // 等真正的间歇（或明显突起）才允许下一条
     fallTs = null;                             // 清掉本段回落时刻，避免影响下一段时长
     trigPendingTs = 0; trigPendingPeak = 0;
     postSessionCooldownTs = nowTs;             // 事件结束进入冷却期，期内不更新背景
@@ -744,6 +771,18 @@ const SESSION_IDLE_CLOSE_SEC = 10;  // 兜底：连续这么久没有任何一�
  * 旧值 0.4 秒会把一段连续噪声在每次短暂回落时切断，产生大量 <2 秒的碎片记录；
  * 3 秒内的再次超线视为同一次噪声，继续累加到当前记录（时长/峰值统一计算）。 */
 const MERGE_GAP_SEC = 3;
+/* 相对回落收尾：比本段峰值低 RELEASE_DROP_DB 并持续 MERGE_GAP_SEC 就结束。
+ * 为什么必须有：MacBook 自带麦克风会把风扇/机身底噪抬到触发线附近，绝对结束线被
+ * 钳到触发线后永远够不到 → 一次 0.3 秒的撞击被记成 60 秒，录音几乎全是底噪。
+ * 相对回落与绝对结束线取"或"，谁先满足谁结束。 */
+const RELEASE_DROP_DB = 12;
+/* 稳态判定：整段电平起伏小于 STEADY_FLAT_DB 说明不是"事件"而是持续嗡声（风扇/空调/街道）。 */
+const STEADY_FLAT_DB = 4;
+/* 突起判定：比本段"基座电平"高出 BURST_RISE_DB 才算真噪声起来。
+ * 会话被底噪撑开时（MacBook 风扇/空调一直压着触发线），真正的那声噪声中途才出现，
+ * 记录与录音都应该以突起时刻为起点，而不是底噪开始的那一秒。 */
+const BURST_RISE_DB = 8;
+const STEADY_CUT_HOLD_MS = 3600000;  // 稳态嗡声（无起伏）压 1 小时，期间不再开记
 const TRIG_HOLD_SEC = 0.15;   // 连续超触发线 0.15 秒（2 拍）才开记：检测值已是区间峰值，不需要 3 拍去抖
 /* 单点尖峰直接开记：震楼器/撞击类噪声只有 100~300ms，靠"连续 0.3 秒超线"永远等不到
  * （100ms 轮询 + 46ms 测量窗，一次撞击最多命中 2~3 拍，实测 100% 漏记）。
@@ -774,8 +813,16 @@ function processOverThreshold(currentDb){
   // 后面的瞬时尖峰线和结束线都以它为基准，避免三处各算一套互相打架。
   var trigLevel = gapOn ? Math.min(thr, noiseFloorDb + gapVal)
                         : (early ? Math.min(thr, triggerLevel) : thr);
+  lastTrigLevel = trigLevel;
   if(!overSession.active){
     fallTs = null;
+    /* 间歇处理：上一段结束后，若电平还挂在触发线上（底噪/持续声没停），不重复开记；
+     * 只有回到触发线以下（真有间歇）或出现明显突起，才算下一次噪声。 */
+    if(needRearm){
+      if(currentDb <= trigLevel){ needRearm = false; }
+      else if(currentDb < trigLevel + BURST_RISE_DB){ return; }
+      else { needRearm = false; }
+    }
     // 持续噪声节流：连续多段被 60 秒硬切（说明环境一直高于触发线）时，
     // 5 分钟内不再重复落样本；只有电平比持续段高出 SUSTAIN_RISE_DB 才恢复触发，避免漏掉真事件。
     if(nowTs < sustainedHoldUntilTs && currentDb < sustainedLevel + SUSTAIN_RISE_DB){ return; }
@@ -791,7 +838,10 @@ function processOverThreshold(currentDb){
         overSession.active = true;
         overSession.startTs = trigPendingTs;
         overSession.peakDb = Math.max(trigPendingPeak, currentDb);
+        overSession.minDb = currentDb;
         overSession.avgDb = overSession.peakDb;
+        overSession.baseDb = currentDb;   // 基座=触发电平，之后只在回落时慢跟
+        overSession.burstTs = 0;          // 突起时刻：会话被底噪撑开时会用它做记录起点
         lastTrigTs = nowTs;
         trigPendingTs = 0; trigPendingPeak = 0;
       }
@@ -799,15 +849,39 @@ function processOverThreshold(currentDb){
   } else {
     var sessionDur = (nowTs - overSession.startTs)/1000;
     if(sessionDur >= MAX_SESSION_SEC){
-      // 连续被硬切说明环境一直高于触发线（稳态嗡声 / 持续噪声），进入节流，别每分钟再落一条
+      /* 到硬上限还没结束，说明电平一直没回落到结束线。这里先判断它是"持续嗡声"还是"真事件"：
+       * 整段起伏 < STEADY_FLAT_DB 的是风扇/空调/街道这类稳态底噪，不是可取证的一次噪声。 */
+      var flat = (overSession.peakDb - overSession.minDb) < STEADY_FLAT_DB;
       maxCutStreak++;
-      if(maxCutStreak >= 2){
+      if(flat || maxCutStreak >= 2){
         sustainedLevel = overSession.avgDb || overSession.peakDb;
-        sustainedHoldUntilTs = nowTs + SUSTAIN_HOLD_MS;
+        // 稳态嗡声压 10 分钟，普通持续噪声压 5 分钟；期间只有高出 SUSTAIN_RISE_DB 才重新触发
+        sustainedHoldUntilTs = nowTs + (flat ? STEADY_CUT_HOLD_MS : SUSTAIN_HOLD_MS);
+      }
+      /* 整段没有起伏、而且只比本底高一点 == 稳态底噪（MacBook 风扇、空调、街道嗡声），
+       * 不是"一次噪声"。真正的高电平持续噪声（打钻/震楼器，高于本底 10dB 以上）照常落库。 */
+      var backgroundish = flat && ((overSession.avgDb || overSession.peakDb) - noiseFloorDb) < 10;
+      if(backgroundish){
+        /* 底噪段一律不落库：否则会出现"一整天每 60 秒一条、点开全是背景噪声"的记录堆。
+         * 压 1 小时，并且要求电平回到触发线以下（或有 +8dB 的突起）才允许下次开记。 */
+        steadyCutSavedTs = nowTs;
+        dropCount("steadyCut");
+        resetOverSession(); fallTs = null; trigPendingTs = 0; trigPendingPeak = 0;
+        needRearm = true;
+        return;
       }
       closeAndSaveSession(); return;
     }
     if(currentDb > overSession.peakDb) overSession.peakDb = currentDb;
+    if(currentDb < overSession.minDb) overSession.minDb = currentDb;
+    /* 基座电平：只在贴近基座时慢跟（房间底噪漂移），一旦明显突起就记住第一次突起的时刻。
+     * 只记第一次：同一段噪声内的短促回落不该把起点往后推，否则时长会被切成碎片。 */
+    var riseDb = currentDb - overSession.baseDb;
+    if(riseDb >= BURST_RISE_DB){
+      if(!overSession.burstTs && overSession.startTs + 1000 < nowTs) overSession.burstTs = nowTs;
+    } else if(riseDb <= 3){
+      overSession.baseDb += (currentDb - overSession.baseDb) * 0.05;
+    }
     overSession.avgDb = overSession.avgDb + (currentDb - overSession.avgDb)*0.02;   // 慢速均值，用于判断"持续电平" 
     if(currentDb > trigLevel) lastTrigTs = nowTs;
     // 兜底：会话开着，但已经 SESSION_IDLE_CLOSE_SEC 秒没有任何一拍真正超过触发线，
@@ -825,7 +899,12 @@ function processOverThreshold(currentDb){
     // 再给本底抖动留余量：结束线不得低于 背景+RELEASE_MARGIN_DB，否则安静房间里永远回落不到位
     var releaseLevel = Math.max(baseRelease, noiseFloorDb + RELEASE_MARGIN_DB);
     if(releaseLevel > trigLevel) releaseLevel = trigLevel;
-    if(currentDb > releaseLevel){ fallTs=null; }
+    lastReleaseLevel = releaseLevel;
+    /* 相对回落：比本段峰值低 RELEASE_DROP_DB。房间有稳定底噪时绝对结束线够不着，
+     * 只有它能把"一次撞击 + 后面的嗡嗡底噪"正确收在撞击结束处（否则拖到 60 秒）。 */
+    var relDrop = (overSession.peakDb - currentDb) >= RELEASE_DROP_DB;
+    var quiet = (currentDb <= releaseLevel) || relDrop;
+    if(!quiet){ fallTs=null; }
     else {
       if(fallTs===null) fallTs=nowTs;
       else if((nowTs-fallTs)/1000 >= MERGE_GAP_SEC){ maxCutStreak = 0; sustainedHoldUntilTs = 0; closeAndSaveSession(); }
@@ -1713,7 +1792,7 @@ async function startMonitor(){
   startPending=true;
   autoMarkDay();    // 手动或自动，只要今天启动过就记下来：避免 11:00–13:00 的兜底检查把手动停掉的采集又拉起来
   initAlwaysOn();   // 确保 GPS 已启动（麦克风/摄像头由下方 ensureStream 在点击后开启）
-  acquireWakeLock(); resetOverSession();
+  acquireWakeLock(); resetOverSession(); resetSustainGuard();
   noiseFloorDb=30; noiseFloorSamples=0; noiseFloorSum=0; calArr=[]; postSessionCooldownTs=0;
   fallTs=null; trigPendingTs=0; trigPendingPeak=0;
   var _hc=new Date().getHours(); noiseFloorCalSec = (_hc>=1 && _hc<6) ? 10 : 2;  // 凌晨 1-6 点 10s 校准，白天快速 2s
