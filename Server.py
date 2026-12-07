@@ -10,14 +10,18 @@ import os
 import re
 import glob
 import math
+import hashlib
+import hmac
+import secrets
 import subprocess
 import base64
 import zipfile
 import shutil
+from http.cookies import SimpleCookie
 import user_agents  # 解析 User-Agent → 可读的设备/系统（如 iOS 12.0 iPhone）
 import threading
 from datetime import datetime
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, unquote, quote_plus
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 import html
@@ -276,7 +280,7 @@ LOC_PENDING = "—"
 # 分页外壳标记：写在文件开头 300 字节内，用于区分「外壳」与旧版整文件日志
 SHELL_MARK = 'name="qs-shell"'
 # 静态资源版本号：写进日志页 URL，强制浏览器取最新 CSS/JS（避免旧脚本不带标签过滤参数）
-ASSET_VER = "20261106d"
+ASSET_VER = "20261207b"
 
 
 PAGE_SIZE = 20           # 每页最多显示条数
@@ -294,7 +298,7 @@ EXPORT_DIR = os.path.join(LOG_DIR, "exports")
 # 旧版分页 JSON 文件名：{起}_{止}.json（启动时导入数据库后归档）
 _PAGE_JSON_RE = re.compile(r"^\d{8}_\d{6}_\d{8}_\d{6}\.json$")
 
-# 日志 HTML 外壳：只含表头、导出栏与分页栏，记录存 SQLite，翻页时才按需加载
+# 日志 HTML 外壳：只含表头、波形、导出栏与分页栏，记录存 SQLite，翻页时才按需加载
 LOG_SHELL = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -306,9 +310,37 @@ LOG_SHELL = """<!DOCTYPE html>
 <script src="../js/player.js"></script>
 </head>
 <body>
+<div class="authbar" id="qsAuthBar">
+  <span class="ab-u" id="qsAuthUser">👤 …</span>
+  <a class="ab-l" href="/index.html">监测台</a>
+  <a class="ab-l" href="/admin.html" id="qsAuthAdmin" hidden>用户管理</a>
+  <button type="button" class="ab-out" id="qsAuthOut">退出</button>
+</div>
 <h2>噪声监测日志{tag_label}{early_tag}</h2>
 <p>《噪声污染防治法》扰民噪声：白天(>=6点 &lt;22点) &gt; 55 dB(A)；夜间 &gt; 45 dB(A)；录像由 /review.html 回看。日志创建时间：{boot_time}</p>
 <p id="locLine" class="loc-bar">📍 位置：{loc_line}</p>
+
+<!-- 当日噪声波形：横轴是当天真实时间（00:00–24:00，按真实间隔排布，不是等距散点），
+     纵轴是峰值 dB。数据来自 /api/log/series（只含当前登录用户自己的记录）。
+     鼠标/手指停在图上即显示该时刻的年月日时分秒与分贝。 -->
+<section class="wave-card" id="waveCard">
+  <div class="wc-h">
+    <span class="nm">当日噪声波形</span>
+    <span class="wc-sub" id="waveSub">加载中…</span>
+  </div>
+  <div class="wc-wrap" id="waveWrap">
+    <canvas id="dayWave"></canvas>
+    <div class="wc-tip" id="waveTip" hidden></div>
+  </div>
+  <div class="wc-legend">
+    <span class="lg lg-pt">峰值 dB</span>
+    <span class="lg lg-line">夜间 45 dB</span>
+    <span class="lg lg-day">白天 55 dB</span>
+    <span class="lg lg-tag">本页标签</span>
+    <span class="lg lg-hint">鼠标/手指停在图上查看具体时刻与分贝</span>
+  </div>
+</section>
+
 <div class="exp-bar">
   <label>导出范围：<input type="date" id="expStart"></label>
   <span>~</span>
@@ -333,6 +365,8 @@ LOG_SHELL = """<!DOCTYPE html>
 </table>
 <div class="pgbar" id="pgbar2"></div>
 <script>window.__LOG_CFG__={cfg};</script>
+<script src="../js/auth-ui.js?v={asset_ver}"></script>
+<script src="../js/wave.js?v={asset_ver}"></script>
 <script src="../js/logview.js?v={asset_ver}"></script>
 </body>
 </html>
@@ -640,13 +674,31 @@ _CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS records(
     ts TEXT PRIMARY KEY, date TEXT NOT NULL, hour INTEGER, t TEXT, stamp TEXT,
     tag TEXT, dur TEXT, peak REAL, audio TEXT, mime TEXT, ip TEXT, ua TEXT,
-    ua_raw TEXT, addr TEXT, lat REAL, lon REAL, loc_title TEXT
+    ua_raw TEXT, addr TEXT, lat REAL, lon REAL, loc_title TEXT, uid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_records_date ON records(date);
 CREATE INDEX IF NOT EXISTS idx_records_peak ON records(date, peak);
 CREATE TABLE IF NOT EXISTS migrated_files(name TEXT PRIMARY KEY, at TEXT);
 -- 逆地理编码持久缓存：相同/相近经纬度只调一次高德，服务重启后仍生效
 CREATE TABLE IF NOT EXISTS regeo_cache(key TEXT PRIMARY KEY, address TEXT, at REAL);
+-- 多用户：账号与登录会话（会话落库，服务重启后仍有效；过期/登出即删）
+CREATE TABLE IF NOT EXISTS users(
+    uid INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    pass_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT,
+    last_login TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    token TEXT PRIMARY KEY,
+    uid INTEGER NOT NULL,
+    created REAL,
+    last_seen REAL,
+    ip TEXT,
+    ua TEXT
+);
 """
 
 
@@ -667,6 +719,12 @@ def init_db():
         con = _db_conn()
         try:
             con.executescript(_CREATE_SQL)
+            # 老库补列：records.uid（录音归属用户）。SQLite 不支持 ADD COLUMN IF NOT EXISTS，
+            # 用 PRAGMA 判断后再加，可重复执行。
+            cols = {r[1] for r in con.execute("PRAGMA table_info(records)").fetchall()}
+            if "uid" not in cols:
+                con.execute("ALTER TABLE records ADD COLUMN uid INTEGER")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_records_uid ON records(uid)")
             con.commit()
         finally:
             con.close()
@@ -727,21 +785,372 @@ def mark_file_migrated(name):
             con.close()
 
 
+# ==================== 账户 / 会话 ====================
+# 设计要点：
+# 1) 密码只存 PBKDF2-HMAC-SHA256 派生值（每账号独立随机盐），不存明文也不可逆；
+# 2) 登录态是服务端会话（sessions 表）+ HttpOnly Cookie，重启服务不掉线；
+# 3) 录音记录带 uid，普通用户只见自己的数据，管理员见全部；
+# 4) 首次启动自动创建管理员 xxyxx；已存在则不覆盖（避免把改过的密码重置回去）。
+SESSION_COOKIE = "qs_sid"
+SESSION_TTL = 30 * 24 * 3600      # 30 天滑动过期
+PBKDF2_ROUNDS = 260000
+ADMIN_USERNAME = "xxyxx"
+ADMIN_PASSWORD = "Miracle***888"
+# 登录失败限流：同一 IP 连续失败 5 次锁 60 秒，防止在线爆破
+_LOGIN_FAILS = {}
+_LOGIN_FAIL_LOCK = threading.Lock()
+_LOGIN_MAX_FAIL = 5
+_LOGIN_LOCK_SEC = 60
+
+_USERS_SQL = """CREATE TABLE IF NOT EXISTS users(
+    uid INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    pass_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT,
+    last_login TEXT
+)"""
+
+
+def hash_password(password):
+    """密码 → 'pbkdf2_sha256$轮数$盐hex$摘要hex'"""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt, PBKDF2_ROUNDS)
+    return f"pbkdf2_sha256${PBKDF2_ROUNDS}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password, stored):
+    """常数时间比较，避免时序侧信道；格式不认识一律判失败"""
+    try:
+        algo, rounds, salt_hex, hash_hex = str(stored).split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"),
+                                 bytes.fromhex(salt_hex), int(rounds))
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+
+def valid_username(name):
+    """账号规则：3~32 位，字母/数字/下划线/点/连字符，允许中文"""
+    name = str(name or "").strip()
+    if not (3 <= len(name) <= 32):
+        return ""
+    if re.search(r"[\s/'\"\\<>&%]", name):
+        return ""
+    return name
+
+
+def valid_password(pw):
+    pw = str(pw or "")
+    return pw if len(pw) >= 6 and len(pw) <= 128 else ""
+
+
+def _user_row_to_dict(row):
+    if row is None:
+        return None
+    return {"uid": row["uid"], "username": row["username"], "role": row["role"],
+            "active": int(row["active"] or 0), "created_at": row["created_at"] or "",
+            "last_login": row["last_login"] or ""}
+
+
+def get_user_by_name(username):
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            return _user_row_to_dict(con.execute(
+                "SELECT * FROM users WHERE username=?", (str(username),)).fetchone())
+        finally:
+            con.close()
+
+
+def get_user_by_uid(uid):
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            return _user_row_to_dict(con.execute(
+                "SELECT * FROM users WHERE uid=?", (int(uid),)).fetchone())
+        finally:
+            con.close()
+
+
+def create_user(username, password, role="user", active=1):
+    """建账号；用户名重复抛 ValueError。返回 uid"""
+    name = valid_username(username)
+    if not name:
+        raise ValueError("账号需 3~32 位，不能含空格或特殊符号")
+    pw = valid_password(password)
+    if not pw:
+        raise ValueError("密码至少 6 位")
+    role = "admin" if role == "admin" else "user"
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            cur = con.execute(
+                "INSERT INTO users(username, pass_hash, role, active, created_at) VALUES(?,?,?,?,?)",
+                (name, hash_password(pw), role, 1 if active else 0,
+                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            con.commit()
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            raise ValueError("该账号已存在")
+        finally:
+            con.close()
+
+
+def ensure_admin():
+    """首次启动创建管理员；已存在则原样保留（不改密码）"""
+    try:
+        init_db()
+        with _db_lock:
+            con = _db_conn()
+            try:
+                con.execute(_USERS_SQL)
+                con.commit()
+                row = con.execute("SELECT uid FROM users WHERE username=?", (ADMIN_USERNAME,)).fetchone()
+            finally:
+                con.close()
+        if row:
+            return row["uid"]
+        uid = create_user(ADMIN_USERNAME, ADMIN_PASSWORD, role="admin")
+        print(f"[账户] 已创建管理员 {ADMIN_USERNAME}（uid={uid}）")
+        return uid
+    except Exception as e:
+        print(f"[账户] 初始化管理员失败: {e}")
+        return None
+
+
+def list_users():
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            rows = con.execute("SELECT * FROM users ORDER BY uid").fetchall()
+            counts = dict(con.execute(
+                "SELECT uid, COUNT(*) FROM records GROUP BY uid").fetchall())
+        finally:
+            con.close()
+    out = []
+    for r in rows:
+        d = _user_row_to_dict(r)
+        # 管理员看到的是全库，records 计数只对普通用户有意义，管理员单独给总数
+        d["records"] = counts.get(d["uid"], 0)
+        out.append(d)
+    return out
+
+
+def count_all_records():
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            return con.execute("SELECT COUNT(*) FROM records").fetchone()[0]
+        finally:
+            con.close()
+
+
+def update_user(uid, password=None, active=None, role=None):
+    """改密码 / 启停 / 角色。返回 True 表示有改动"""
+    sets, args = [], []
+    if password is not None:
+        pw = valid_password(password)
+        if not pw:
+            raise ValueError("密码至少 6 位")
+        sets.append("pass_hash=?")
+        args.append(hash_password(pw))
+    if active is not None:
+        sets.append("active=?")
+        args.append(1 if active else 0)
+    if role is not None:
+        sets.append("role=?")
+        args.append("admin" if role == "admin" else "user")
+    if not sets:
+        return False
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            con.execute(f"UPDATE users SET {', '.join(sets)} WHERE uid=?", args + [int(uid)])
+            con.commit()
+        finally:
+            con.close()
+    # 改密码/停用后，把该账号已登录的会话全部作废
+    if password is not None or (active is not None and not active):
+        kill_user_sessions(uid)
+    return True
+
+
+def delete_user(uid, transfer_to=None):
+    """删账号。transfer_to 给定时先把其录音记录转给该用户（默认转给管理员）"""
+    init_db()
+    moved = 0
+    with _db_lock:
+        con = _db_conn()
+        try:
+            if transfer_to is not None:
+                cur = con.execute("UPDATE records SET uid=? WHERE uid=?", (int(transfer_to), int(uid)))
+                moved = cur.rowcount or 0
+            con.execute("DELETE FROM sessions WHERE uid=?", (int(uid),))
+            con.execute("DELETE FROM users WHERE uid=?", (int(uid),))
+            con.commit()
+        finally:
+            con.close()
+    return moved
+
+
+def reassign_records(from_uid, to_uid):
+    """把 from_uid 的记录（from_uid=0 表示所有无主记录）转给 to_uid"""
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            if int(from_uid) == 0:
+                cur = con.execute("UPDATE records SET uid=? WHERE uid IS NULL OR uid=0", (int(to_uid),))
+            else:
+                cur = con.execute("UPDATE records SET uid=? WHERE uid=?", (int(to_uid), int(from_uid)))
+            con.commit()
+            return cur.rowcount or 0
+        finally:
+            con.close()
+
+
+def adopt_orphan_records(admin_uid):
+    """把历史/迁移进来的「无主」录音统一归到管理员（需求：现有录音数据全部归属管理员）"""
+    if not admin_uid:
+        return 0
+    n = reassign_records(0, admin_uid)
+    if n:
+        print(f"[账户] 已把 {n} 条无主录音记录归属给管理员 uid={admin_uid}")
+    return n
+
+
+def create_session(uid, ip="", ua=""):
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            con.execute("DELETE FROM sessions WHERE last_seen<?", (now - SESSION_TTL,))
+            con.execute("INSERT INTO sessions(token,uid,created,last_seen,ip,ua) VALUES(?,?,?,?,?,?)",
+                        (token, int(uid), now, now, str(ip or "")[:64], str(ua or "")[:300]))
+            con.execute("UPDATE users SET last_login=? WHERE uid=?",
+                        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), int(uid)))
+            con.commit()
+        finally:
+            con.close()
+    return token
+
+
+def get_session(token):
+    if not token:
+        return None
+    init_db()
+    now = time.time()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            row = con.execute(
+                "SELECT s.uid, s.last_seen, u.username, u.role, u.active FROM sessions s "
+                "JOIN users u ON u.uid=s.uid WHERE s.token=?", (str(token),)).fetchone()
+            if not row:
+                return None
+            if now - float(row["last_seen"] or 0) > SESSION_TTL:
+                con.execute("DELETE FROM sessions WHERE token=?", (str(token),))
+                con.commit()
+                return None
+            if not int(row["active"] or 0):
+                return None
+            # 滑动续期：10 分钟以上才写一次，避免每个请求都写库
+            if now - float(row["last_seen"] or 0) > 600:
+                con.execute("UPDATE sessions SET last_seen=? WHERE token=?", (now, str(token)))
+                con.commit()
+            return {"uid": int(row["uid"]), "username": row["username"], "role": row["role"]}
+        finally:
+            con.close()
+
+
+def destroy_session(token):
+    if not token:
+        return
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            con.execute("DELETE FROM sessions WHERE token=?", (str(token),))
+            con.commit()
+        finally:
+            con.close()
+
+
+def kill_user_sessions(uid):
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            con.execute("DELETE FROM sessions WHERE uid=?", (int(uid),))
+            con.commit()
+        finally:
+            con.close()
+
+
+def _login_locked(key):
+    with _LOGIN_FAIL_LOCK:
+        rec = _LOGIN_FAILS.get(key)
+        if not rec:
+            return 0
+        n, ts = rec
+        if n < _LOGIN_MAX_FAIL:
+            return 0
+        left = int(_LOGIN_LOCK_SEC - (time.time() - ts))
+        return max(0, left)
+
+
+def _login_fail(key):
+    with _LOGIN_FAIL_LOCK:
+        n = (_LOGIN_FAILS.get(key) or (0, 0))[0]
+        _LOGIN_FAILS[key] = (n + 1, time.time())
+
+
+def _login_ok(key):
+    with _LOGIN_FAIL_LOCK:
+        _LOGIN_FAILS.pop(key, None)
+
+
+def _uid_scope(user):
+    """查询作用域：管理员 → None（不过滤）；普通用户 → 自己的 uid"""
+    if not user:
+        return -1
+    if user.get("role") == "admin":
+        return None
+    return int(user.get("uid") or 0)
+
+
 def _record_values(date, rec):
     """记录 dict → 数据库一行（顺序与 INSERT 列一致）"""
     hour = _record_hour(rec)
+    uid = rec.get("uid")
+    try:
+        uid = int(uid) if uid not in (None, "") else None
+    except (TypeError, ValueError):
+        uid = None
     return (
         str(rec.get("ts") or ""), date, hour, str(rec.get("t") or ""), str(rec.get("stamp") or ""),
         str(rec.get("tag") or ""), str(rec.get("dur") or ""), _to_float(rec.get("peak")),
         str(rec.get("audio") or ""), str(rec.get("mime") or ""), str(rec.get("ip") or ""),
         str(rec.get("ua") or ""), str(rec.get("uaRaw") or ""), str(rec.get("addr") or ""),
-        rec.get("lat"), rec.get("lon"), str(rec.get("locTitle") or ""),
+        rec.get("lat"), rec.get("lon"), str(rec.get("locTitle") or ""), uid,
     )
 
 
 _INSERT_SQL = """INSERT OR REPLACE INTO records
-(ts,date,hour,t,stamp,tag,dur,peak,audio,mime,ip,ua,ua_raw,addr,lat,lon,loc_title)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+(ts,date,hour,t,stamp,tag,dur,peak,audio,mime,ip,ua,ua_raw,addr,lat,lon,loc_title,uid)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 
 
 def append_log_record(date, record):
@@ -778,20 +1187,26 @@ def _row_to_record(row):
         "audio": row["audio"] or "", "mime": row["mime"] or "", "ip": row["ip"] or "",
         "ua": row["ua"] or "", "uaRaw": row["ua_raw"] or "", "addr": row["addr"] or "",
         "lat": row["lat"], "lon": row["lon"], "locTitle": row["loc_title"] or "",
+        "uid": row["uid"],
     }
 
 
-def list_tags_for_date(date, early=False):
-    """某天出现过的标签（去重升序），供旧日志迁移后按标签建独立日志页"""
+def list_tags_for_date(date, early=False, uid=None):
+    """某天出现过的标签（去重升序），供旧日志迁移后按标签建独立日志页。
+    uid 为 None 表示不过滤（管理员）；否则只看该用户的记录。"""
     init_db()
     where = "date=?"
+    args = [date]
     if early:
         where += " AND hour>=1 AND hour<6"
+    if uid is not None:
+        where += " AND uid=?"
+        args.append(int(uid))
     with _db_lock:
         con = _db_conn()
         try:
             rows = con.execute(
-                f"SELECT DISTINCT tag FROM records WHERE {where} ORDER BY tag", (date,)).fetchall()
+                f"SELECT DISTINCT tag FROM records WHERE {where} ORDER BY tag", args).fetchall()
         finally:
             con.close()
     return [r["tag"] or "" for r in rows]
@@ -805,9 +1220,9 @@ _SORT_SQL = {
 }
 
 
-def _log_where(date, early=False, tag=""):
-    """日志查询条件：日期 + 可选凌晨时段 + 可选标签（标签为空表示不过滤）。
-    返回 (where 子句, 参数列表)，供分页/导出/打包共用。"""
+def _log_where(date, early=False, tag="", uid=None):
+    """日志查询条件：日期 + 可选凌晨时段 + 可选标签（标签为空表示不过滤）+ 可选归属用户。
+    返回 (where 子句, 参数列表)，供分页/导出/打包共用。uid=None 表示不过滤（管理员视角）。"""
     where, args = "date=?", [date]
     if early:
         where += " AND hour>=1 AND hour<6"
@@ -815,13 +1230,16 @@ def _log_where(date, early=False, tag=""):
     if tag:
         where += " AND tag=?"
         args.append(tag)
+    if uid is not None:
+        where += " AND uid=?"
+        args.append(int(uid))
     return where, args
 
 
-def query_log_page(date, page=0, size=PAGE_SIZE, sort="time", early=False, tag=""):
+def query_log_page(date, page=0, size=PAGE_SIZE, sort="time", early=False, tag="", uid=None):
     """按日期取一页（sort: time / time_desc / peak_desc / peak_asc）"""
     init_db()
-    where, args = _log_where(date, early, tag)
+    where, args = _log_where(date, early, tag, uid)
     order = _SORT_SQL.get(sort, _SORT_SQL["time"])
     try:
         page = max(0, int(page))
@@ -841,7 +1259,7 @@ def query_log_page(date, page=0, size=PAGE_SIZE, sort="time", early=False, tag="
             "rows": [_row_to_record(r) for r in rows]}
 
 
-def query_log_range(start, end, tag=""):
+def query_log_range(start, end, tag="", uid=None):
     """按日期范围（含首尾）取全部记录，供导出证据包"""
     init_db()
     where, args = "date>=? AND date<=?", [start, end]
@@ -849,6 +1267,9 @@ def query_log_range(start, end, tag=""):
     if tag:
         where += " AND tag=?"
         args.append(tag)
+    if uid is not None:
+        where += " AND uid=?"
+        args.append(int(uid))
     with _db_lock:
         con = _db_conn()
         try:
@@ -859,10 +1280,10 @@ def query_log_range(start, end, tag=""):
     return [_row_to_record(r) for r in rows]
 
 
-def query_log_all(date, early=False, tag=""):
+def query_log_all(date, early=False, tag="", uid=None):
     """取某一天（可只取凌晨时段、可只取某标签）的全部记录，按时间升序 —— 离线 ZIP 打包用"""
     init_db()
-    where, args = _log_where(date, early, tag)
+    where, args = _log_where(date, early, tag, uid)
     with _db_lock:
         con = _db_conn()
         try:
@@ -889,10 +1310,10 @@ def exportable_records(recs):
     return out
 
 
-def query_export_count(date, early=False, tag=""):
+def query_export_count(date, early=False, tag="", uid=None):
     """某天可导出的记录数（有录音且峰值 > 0），供导出界面显示"""
     init_db()
-    where, args = _log_where(date, early, tag)
+    where, args = _log_where(date, early, tag, uid)
     where += " AND audio<>'' AND peak IS NOT NULL AND peak>0"
     with _db_lock:
         con = _db_conn()
@@ -931,11 +1352,11 @@ def _player_js_source():
         return ""
 
 
-def build_evidence_html(start, end, tag=""):
+def build_evidence_html(start, end, tag="", uid=None):
     """生成可离线打开的静态证据日志（音频内嵌 dataURL，无服务器也能播放）。
-    传入标签时只导出该标签的记录（与标签日志页一致）。"""
+    传入标签时只导出该标签的记录（与标签日志页一致）；uid 限定导出哪个用户的数据。"""
     tag = str(tag or "")
-    recs = query_log_range(start, end, tag)
+    recs = query_log_range(start, end, tag, uid)
     peaks = [_to_float(r.get("peak")) for r in recs] or [0.0]
     audios = []
     rows = []
@@ -1102,7 +1523,7 @@ def build_offline_log_html(meta):
 </html>"""
 
 
-def build_offline_log_zip(stem):
+def build_offline_log_zip(stem, uid=None):
     """按日志名（不含 .html）打包离线证据 ZIP：html + js + json + 音频。
     日志名形如 noise_log_日期[_标签][_凌晨0100-0600]，打包只含该标签的记录。
     返回 (zip 路径, 记录数, 音频文件数)；名称非法或日期解析失败返回 None。"""
@@ -1114,7 +1535,7 @@ def build_offline_log_zip(stem):
         return None
     date, tag, early = parsed
     # 证据包只保留有录音且峰值 > 0 的记录（按标签过滤）
-    recs = exportable_records(query_log_all(date, early, tag))
+    recs = exportable_records(query_log_all(date, early, tag, uid))
     meta = {
         "name": stem,
         "date": date,
@@ -1183,14 +1604,25 @@ def list_log_html_stems():
     return items
 
 
-def delete_log_record(ts):
-    """删除一条记录并联动删除其独立音频文件，返回删除条数"""
+def delete_log_record(ts, uid=None):
+    """删除一条记录并联动删除其独立音频文件，返回删除条数。
+    uid 给定时只允许删该用户自己的记录（普通用户不能删别人的、也删不动）；
+    音频文件只有在记录真的被删掉后才删除。"""
     init_db()
+    row = None
+    removed = 0
     with _db_lock:
         con = _db_conn()
         try:
-            row = con.execute("SELECT audio FROM records WHERE ts=?", (str(ts),)).fetchone()
-            removed = con.execute("DELETE FROM records WHERE ts=?", (str(ts),)).rowcount
+            if uid is None:
+                row = con.execute("SELECT audio FROM records WHERE ts=?", (str(ts),)).fetchone()
+                removed = con.execute("DELETE FROM records WHERE ts=?", (str(ts),)).rowcount
+            else:
+                row = con.execute("SELECT audio FROM records WHERE ts=? AND uid=?",
+                                  (str(ts), int(uid))).fetchone()
+                if row:
+                    removed = con.execute("DELETE FROM records WHERE ts=? AND uid=?",
+                                          (str(ts), int(uid))).rowcount
             con.commit()
         finally:
             con.close()
@@ -1360,9 +1792,9 @@ def refresh_shell_locations():
             print(f"[位置回填失败] {fn}: {e}")
 
 
-def write_log_shell_file(log_file_path, date, early=False, loc_line=None, tag=""):
+def write_log_shell_file(log_file_path, date, early=False, loc_line=None, tag="", boot_time=None):
     """写日志外壳（含创建时间、标签与位置抬头）。记录不写在这里，由页面按页从数据库加载"""
-    boot_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    boot_time = boot_time or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     tag = str(tag or "")
     if not loc_line:
         loc_line = latest_location_line(date, tag)
@@ -1379,6 +1811,51 @@ def write_log_shell_file(log_file_path, date, early=False, loc_line=None, tag=""
     with _io_lock:
         with open(log_file_path, "w", encoding="utf-8") as f:
             f.write(text)
+
+
+_BOOT_TIME_RE = re.compile(r"日志创建时间：(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+_LOC_LINE_RE = re.compile(r'<p id="locLine"[^>]*>📍 位置：(.*?)</p>', re.DOTALL)
+
+
+def refresh_shell_markup():
+    """把已有日志页升级到最新外壳（新增当日波形、用户条）。
+    保留原“日志创建时间”与抬头位置，不因为重启改掉历史页面的元信息。
+    旧页面的 HTML 不再是记录载体（记录早已在 SQLite），重写外壳不丢任何数据。"""
+    try:
+        names = [n for n in os.listdir(LOG_DIR)
+                 if n.startswith("noise_log_") and n.endswith(".html")]
+    except OSError:
+        return 0
+    changed = 0
+    for fn in names:
+        parsed = parse_log_stem(fn[:-5])
+        if not parsed:
+            continue
+        date, tag, early = parsed
+        path = os.path.join(LOG_DIR, fn)
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if SHELL_MARK not in text[:400]:
+            continue          # 旧版（数据内嵌在 HTML 里）的日志：交给迁移逻辑，不覆盖
+        if 'id="dayWave"' in text and "auth-ui.js" in text:
+            continue          # 已是最新外壳
+        m = _BOOT_TIME_RE.search(text)
+        boot_time = m.group(1) if m else None
+        lm = _LOC_LINE_RE.search(text)
+        loc = html.unescape(lm.group(1)).strip() if lm else None
+        if loc == LOC_PENDING:
+            loc = None
+        try:
+            write_log_shell_file(path, date, early, loc, tag, boot_time)
+            changed += 1
+        except OSError:
+            continue
+    if changed:
+        print(f"[日志页] 已升级 {changed} 个页面的外壳（新增当日波形与用户条）")
+    return changed
 
 
 def ensure_tag_shells(date):
@@ -1441,6 +1918,9 @@ def refresh_shell_assets():
                      f"../css/1.css?v={ASSET_VER}", text)
         new = re.sub(r"\.\./js/logview\.js(?:\?v=[^\"'\s>]*)?",
                      f"../js/logview.js?v={ASSET_VER}", new)
+        for _js in ("auth-ui.js", "wave.js"):
+            new = re.sub(r"\.\./js/" + re.escape(_js) + r"(?:\?v=[^\"'\s>]*)?",
+                         f"../js/{_js}?v={ASSET_VER}", new)
         if new != text:
             with _io_lock:
                 with open(path, "w", encoding="utf-8") as f:
@@ -1775,6 +2255,339 @@ class MyHandler(SimpleHTTPRequestHandler):
                 left -= len(chunk)
                 self.wfile.write(chunk)
 
+    # ---------------- 账户 / 登录态 ----------------
+    def _cookie_token(self):
+        raw = self.headers.get("Cookie") or ""
+        if not raw:
+            return ""
+        try:
+            c = SimpleCookie()
+            c.load(raw)
+            m = c.get(SESSION_COOKIE)
+            return m.value if m else ""
+        except Exception:
+            return ""
+
+    def current_user(self):
+        """本请求的登录用户；未登录返回 None。Cookie 优先，其次 Authorization: Bearer（便于脚本/客户端）"""
+        if getattr(self, "_user_loaded", False):
+            return self._user_obj
+        self._user_loaded = True
+        self._user_obj = None
+        self._token = self._cookie_token()
+        if not self._token:
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                self._token = auth[7:].strip()
+        if self._token:
+            try:
+                self._user_obj = get_session(self._token)
+            except Exception:
+                self._user_obj = None
+        return self._user_obj
+
+    def _redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _redirect_login(self):
+        nxt = self.path if self.path.startswith("/") else "/index.html"
+        self._redirect("/login.html?next=" + quote_plus(nxt))
+
+    def _deny(self, msg="未登录", code=401):
+        self._send_json({"ok": False, "err": msg, "needLogin": (code == 401)}, code)
+
+    def _require_admin(self):
+        u = self.current_user()
+        if not u:
+            self._deny()
+            return None
+        if u.get("role") != "admin":
+            self._deny("需要管理员权限", 403)
+            return None
+        return u
+
+    def _audio_owner(self, url):
+        """音频 URL → 归属 uid；查不到（孤儿文件）返回 None"""
+        try:
+            init_db()
+            with _db_lock:
+                con = _db_conn()
+                try:
+                    row = con.execute(
+                        "SELECT uid FROM records WHERE audio=? LIMIT 1", (url,)).fetchone()
+                finally:
+                    con.close()
+            return int(row["uid"]) if row and row["uid"] is not None else None
+        except Exception:
+            return None
+
+    def _serve_audio(self, rel):
+        base = os.path.realpath(AUDIO_DIR)
+        fpath = os.path.realpath(os.path.join(AUDIO_DIR, rel))
+        if not (os.path.commonpath([base, fpath]) == base and os.path.isfile(fpath)):
+            self.send_error(404, "audio not found")
+            return
+        u = self.current_user()
+        if not u:
+            self._deny()
+            return
+        owner = self._audio_owner("/audio/" + rel)
+        # 普通用户只能听自己那条记录对应的录音；无主文件只给管理员
+        if u.get("role") != "admin":
+            if owner is None or int(owner) != int(u["uid"]):
+                self._deny("无权访问该录音", 403)
+                return
+        ctype = _EXT_MIME.get(fpath.rsplit(".", 1)[-1].lower(), "application/octet-stream")
+        self._serve_file_range(fpath, ctype)
+
+    def _serve_video(self, rel):
+        base = os.path.realpath(VIDEO_DIR)
+        fpath = os.path.realpath(os.path.join(VIDEO_DIR, rel))
+        if not (os.path.commonpath([base, fpath]) == base and os.path.isfile(fpath)):
+            self.send_error(404)
+            return
+        u = self.current_user()
+        if not u:
+            self._deny()
+            return
+        if u.get("role") != "admin":
+            # 设备目录的所有者：上传时写入 .owner；没有该文件的老目录只给管理员
+            dev = rel.split("/", 1)[0]
+            owner = -1
+            try:
+                with open(os.path.join(VIDEO_DIR, dev, ".owner"), "r", encoding="utf-8") as f:
+                    owner = int(f.read().strip() or "-1")
+            except Exception:
+                owner = -1
+            if owner != int(u["uid"]):
+                self._deny("无权访问该录像", 403)
+                return
+        ctype = "video/mp4" if fpath.endswith(".mp4") else (
+            "video/webm" if fpath.endswith(".webm") else "application/octet-stream")
+        self._serve_file_range(fpath, ctype)
+
+    # ---------------- 账户接口 ----------------
+    def _read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 1024 * 1024:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except Exception:
+            return {}
+
+    def _set_session_cookie(self, token):
+        parts = [f"{SESSION_COOKIE}={token}", "Path=/", "HttpOnly", "SameSite=Lax",
+                 f"Max-Age={SESSION_TTL}"]
+        if SSL_CONTEXT is not None:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _handle_auth_me(self):
+        u = self.current_user()
+        if not u:
+            self._deny()
+            return
+        self._send_json({"ok": True, "user": u})
+
+    def _handle_auth_login(self):
+        payload = self._read_json_body()
+        name = str(payload.get("username") or "").strip()
+        pw = str(payload.get("password") or "")
+        key = f"{self.client_address[0]}|{name.lower()}"
+        left = _login_locked(key)
+        if left:
+            self._send_json({"ok": False, "err": f"尝试次数过多，请 {left} 秒后再试"}, 429)
+            return
+        u = get_user_by_name(name)
+        if not u or not u.get("active"):
+            _login_fail(key)
+            self._send_json({"ok": False, "err": "账号或密码错误"}, 401)
+            return
+        with _db_lock:
+            con = _db_conn()
+            try:
+                row = con.execute("SELECT pass_hash FROM users WHERE uid=?", (u["uid"],)).fetchone()
+            finally:
+                con.close()
+        if not row or not verify_password(pw, row["pass_hash"]):
+            _login_fail(key)
+            self._send_json({"ok": False, "err": "账号或密码错误"}, 401)
+            return
+        _login_ok(key)
+        token = create_session(u["uid"], self.client_address[0], self.headers.get("User-Agent", ""))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Set-Cookie", self._set_session_cookie(token))
+        self.end_headers()
+        self.wfile.write(json.dumps({"ok": True, "user": {"uid": u["uid"], "username": u["username"],
+                                                          "role": u["role"]}}, ensure_ascii=False).encode("utf-8"))
+
+    def _handle_auth_register(self):
+        payload = self._read_json_body()
+        name = str(payload.get("username") or "").strip()
+        pw = str(payload.get("password") or "")
+        try:
+            uid = create_user(name, pw, role="user")
+        except ValueError as e:
+            self._send_json({"ok": False, "err": str(e)}, 400)
+            return
+        token = create_session(uid, self.client_address[0], self.headers.get("User-Agent", ""))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Set-Cookie", self._set_session_cookie(token))
+        self.end_headers()
+        self.wfile.write(json.dumps({"ok": True, "user": {"uid": uid, "username": name,
+                                                          "role": "user"}}, ensure_ascii=False).encode("utf-8"))
+
+    def _handle_auth_logout(self):
+        tok = getattr(self, "_token", "") or self._cookie_token()
+        destroy_session(tok)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        clear = f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+        if SSL_CONTEXT is not None:
+            clear += "; Secure"
+        self.send_header("Set-Cookie", clear)
+        self.end_headers()
+        self.wfile.write(b'{"ok": true}')
+
+    # ---------------- 管理员接口 ----------------
+    def _handle_admin_users(self):
+        if not self._require_admin():
+            return
+        self._send_json({"ok": True, "users": list_users(), "total_all": count_all_records(),
+                         "admin": ADMIN_USERNAME})
+
+    def _handle_admin_user_create(self):
+        if not self._require_admin():
+            return
+        p = self._read_json_body()
+        try:
+            uid = create_user(p.get("username"), p.get("password"),
+                              role=p.get("role") or "user",
+                              active=0 if p.get("active") is False else 1)
+        except ValueError as e:
+            self._send_json({"ok": False, "err": str(e)}, 400)
+            return
+        self._send_json({"ok": True, "uid": uid})
+
+    def _handle_admin_user_update(self):
+        if not self._require_admin():
+            return
+        p = self._read_json_body()
+        try:
+            uid = int(p.get("uid") or 0)
+        except (TypeError, ValueError):
+            self._send_json({"ok": False, "err": "uid 无效"}, 400)
+            return
+        target = get_user_by_uid(uid)
+        if not target:
+            self._send_json({"ok": False, "err": "用户不存在"}, 404)
+            return
+        me = self.current_user()
+        # 不允许把自己降级/停用，避免把最后一个管理员锁死在门外
+        if uid == me["uid"] and (p.get("role") not in (None, "admin") or p.get("active") is False):
+            self._send_json({"ok": False, "err": "不能停用或降级当前登录的管理员账号"}, 400)
+            return
+        try:
+            update_user(uid,
+                        password=p.get("password") if p.get("password") else None,
+                        active=(None if "active" not in p else bool(p.get("active"))),
+                        role=p.get("role"))
+        except ValueError as e:
+            self._send_json({"ok": False, "err": str(e)}, 400)
+            return
+        self._send_json({"ok": True})
+
+    def _handle_admin_user_delete(self):
+        me = self._require_admin()
+        if not me:
+            return
+        p = self._read_json_body()
+        try:
+            uid = int(p.get("uid") or 0)
+        except (TypeError, ValueError):
+            self._send_json({"ok": False, "err": "uid 无效"}, 400)
+            return
+        if uid == me["uid"]:
+            self._send_json({"ok": False, "err": "不能删除当前登录的账号"}, 400)
+            return
+        users = list_users()
+        admins = [u for u in users if u["role"] == "admin"]
+        target = next((u for u in users if u["uid"] == uid), None)
+        if not target:
+            self._send_json({"ok": False, "err": "用户不存在"}, 404)
+            return
+        if target["role"] == "admin" and len(admins) <= 1:
+            self._send_json({"ok": False, "err": "至少要保留一个管理员"}, 400)
+            return
+        # 删除用户不删数据：其录音默认转给当前管理员（可传 transfer_uid 指定接收人）
+        to_uid = me["uid"]
+        try:
+            if p.get("transfer_uid"):
+                to_uid = int(p["transfer_uid"])
+        except (TypeError, ValueError):
+            to_uid = me["uid"]
+        moved = delete_user(uid, transfer_to=to_uid)
+        self._send_json({"ok": True, "moved": moved, "to_uid": to_uid})
+
+    def _handle_admin_transfer(self):
+        if not self._require_admin():
+            return
+        p = self._read_json_body()
+        try:
+            from_uid = int(p.get("from_uid") or 0)
+            to_uid = int(p.get("to_uid") or 0)
+        except (TypeError, ValueError):
+            self._send_json({"ok": False, "err": "参数无效"}, 400)
+            return
+        if not to_uid or not get_user_by_uid(to_uid):
+            self._send_json({"ok": False, "err": "接收用户不存在"}, 400)
+            return
+        n = reassign_records(from_uid, to_uid)
+        self._send_json({"ok": True, "moved": n})
+
+    # ---------------- 波形数据 ----------------
+    def _handle_log_series(self, parsed):
+        """GET /api/log/series?date=&tag=&early= —— 当天全部噪声事件（波形图数据源）"""
+        q = parse_qs(parsed.query)
+        date = q.get("date", [""])[0]
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+            self._send_json({"ok": False, "err": "date required"}, 400)
+            return
+        tag = q.get("tag", [""])[0]
+        early = q.get("early", ["0"])[0] in ("1", "true", "yes")
+        u = self.current_user()
+        uid = _uid_scope(u)
+        where, args = _log_where(date, early, tag, uid)
+        where += " AND peak IS NOT NULL"
+        init_db()
+        with _db_lock:
+            con = _db_conn()
+            try:
+                rows = con.execute(
+                    f"SELECT t, ts, tag, peak, dur FROM records WHERE {where} ORDER BY ts ASC",
+                    args).fetchall()
+                # 当日标签全集（不受 tag 过滤影响），供图例与"本页标签"高亮
+                targs = [date] + ([int(uid)] if uid is not None else [])
+                twhere = "date=?" + (" AND uid=?" if uid is not None else "")
+                tags = [r[0] or "" for r in con.execute(
+                    f"SELECT DISTINCT tag FROM records WHERE {twhere} ORDER BY tag", targs).fetchall()]
+            finally:
+                con.close()
+        self._send_json({"ok": True, "date": date, "tag": tag, "tags": tags,
+                         "points": [{"t": r["t"], "ts": r["ts"], "tag": r["tag"],
+                                     "peak": r["peak"], "dur": r["dur"]} for r in rows]})
+
     def _write_log_shell(self, log_file_path, date, early=False, loc_line=None, tag=""):
         write_log_shell_file(log_file_path, date, early, loc_line, tag)
 
@@ -1830,8 +2643,18 @@ class MyHandler(SimpleHTTPRequestHandler):
         fname = f"{session_key}_{seg_start}_{seg_end}_seg{seg_index:05d}.webm"
         fpath = os.path.join(dev_dir, fname)
 
+        me = self.current_user()
         with _io_lock:
             os.makedirs(dev_dir, exist_ok=True)
+            # 设备目录归属：只在首次上传时写入，之后不再改动，
+            # 避免同一台设备换账号后旧录像被别人接管（管理员始终可见全部）
+            owner_file = os.path.join(dev_dir, ".owner")
+            if me and not os.path.exists(owner_file):
+                try:
+                    with open(owner_file, "w", encoding="utf-8") as f:
+                        f.write(str(me["uid"]))
+                except OSError:
+                    pass
 
         # 不把整个分片读进内存（一次 30 秒 720p 约 10MB，多设备并发就是内存尖峰），
         # 直接分块落盘到 .part，写完再原子改名；同时放宽本次连接的读超时。
@@ -1868,7 +2691,7 @@ class MyHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         resp = json.dumps({"ok": True, "deviceId": device_id, "sessionKey": session_key,
-                           "file": fname, "bytes": len(data)})
+                           "file": fname, "bytes": written})
         self.wfile.write(resp.encode("utf-8"))
 
     def _handle_video_finalize(self, parsed):
@@ -2077,7 +2900,8 @@ class MyHandler(SimpleHTTPRequestHandler):
         sort = q.get("sort", ["time"])[0]
         early = q.get("early", ["0"])[0] in ("1", "true", "yes")
         tag = q.get("tag", [""])[0]
-        data = query_log_page(date, page, size, sort, early, tag)
+        # 普通用户只看得到自己的记录；管理员不过滤（None）
+        data = query_log_page(date, page, size, sort, early, tag, _uid_scope(self.current_user()))
         self.send_response(200)
         self._set_cors()
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2097,7 +2921,7 @@ class MyHandler(SimpleHTTPRequestHandler):
         if start > end:
             start, end = end, start
         tag = q.get("tag", [""])[0]
-        doc, count = build_evidence_html(start, end, tag)
+        doc, count = build_evidence_html(start, end, tag, _uid_scope(self.current_user()))
         os.makedirs(EXPORT_DIR, exist_ok=True)
         tag_part = ("_" + safe_token(tag, fallback="")) if tag else ""
         fname = (f"noise_evidence_{start}_{end}{tag_part}_"
@@ -2128,7 +2952,7 @@ class MyHandler(SimpleHTTPRequestHandler):
         q = parse_qs(parsed.query)
         name = q.get("name", [""])[0]
         try:
-            res = build_offline_log_zip(name)
+            res = build_offline_log_zip(name, _uid_scope(self.current_user()))
             if not res:
                 self._send_json({"ok": False, "err": "日志名称无效"}, 400)
                 return
@@ -2188,6 +3012,18 @@ class MyHandler(SimpleHTTPRequestHandler):
                     sessions.append({"deviceId": dev, "tag": tag, "sessionStart": start,
                                      "sessionKey": key, "segments": g["segments"],
                                      "mp4s": g["mp4s"], "meta": meta})
+        # 按登录用户过滤：普通用户只看到自己上传的设备目录（设备目录带 .owner 标记）
+        me = self.current_user()
+        if me and me.get("role") != "admin":
+            mine = []
+            for dev in {x.get("deviceId") for x in sessions}:
+                try:
+                    with open(os.path.join(VIDEO_DIR, dev, ".owner"), "r", encoding="utf-8") as f:
+                        if int(f.read().strip() or "-1") == int(me["uid"]):
+                            mine.append(dev)
+                except Exception:
+                    continue
+            sessions = [x for x in sessions if x.get("deviceId") in mine]
         # 最新的会话排在最前：旧实现按目录字典序返回，长跑之后回看页要先滚过一大堆旧会话
         sessions.sort(key=lambda s: (s.get("sessionStart") or ""), reverse=True)
         self.send_response(200)
@@ -2248,7 +3084,9 @@ class MyHandler(SimpleHTTPRequestHandler):
         # 日志抬头位置：客户端上报的地址直接写入，不再留“定位中…”占位符
         loc_line = address or ("" if lat_raw is None and lon_raw is None else coords)
 
+        me = self.current_user()
         record = {
+            "uid": me["uid"] if me else None,   # 录音归属：谁登录上报就归谁（历史数据在启动时统一划给管理员）
             "t": timeText,
             "ts": ts,
             "stamp": stamp,
@@ -2307,8 +3145,9 @@ class MyHandler(SimpleHTTPRequestHandler):
                 ts_list.append(t)
 
         removed = 0
+        scope = _uid_scope(self.current_user())
         for ts in ts_list:
-            removed += delete_log_record(ts)          # 记录 + 独立音频文件
+            removed += delete_log_record(ts, scope)   # 记录 + 独立音频文件（只删得掉自己的）
 
         # 尚未迁移的旧日志 HTML 里的行：一次读每个文件、一次清掉所有目标行
         if ts_list:
@@ -2361,35 +3200,55 @@ class MyHandler(SimpleHTTPRequestHandler):
         settings = save_settings(payload if isinstance(payload, dict) else {})
         self._send_json({"ok": True, **settings})
 
+    # 不需要登录的静态资源与登录页（纯样式/脚本，不含任何数据）
+    PUBLIC_PREFIX = ("/css/", "/js/", "/favicon")
+    PUBLIC_PATHS = ("/login.html",)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        # 没有图标文件，直接 204，省得每个页面都报一条 404
+        if path in ("/favicon.ico", "/favicon.svg"):
+            self.send_response(204)
+            self.end_headers()
+            return
+        # 样式与脚本放行：它们不含用户数据，放行也能让登录页正常渲染
+        if path.startswith(self.PUBLIC_PREFIX):
+            super().do_GET()
+            return
+        # 根路径统一进监测台（否则会列出目录，泄露 logs/videos 结构）
+        if path == "/":
+            self._redirect("/index.html")
+            return
+        user = self.current_user()
+        # 页面（含日志页、证据导出页）必须登录；未登录跳登录页并记住原地址
+        is_page = path.endswith(".html")
+        if is_page and path not in self.PUBLIC_PATHS:
+            if not user:
+                self._redirect_login()
+                return
+        # 接口与媒体：未登录直接 401（前端据此跳登录页）
+        if (path.startswith("/api/") and path not in ("/api/auth/login", "/api/auth/register")) \
+                or path.startswith(("/audio/", "/videos/")):
+            if not user:
+                self._deny()
+                return
         # 噪声样本音频以正确 mime 提供（数据库里只存该 URL）
         if path.startswith("/audio/"):
-            rel = unquote(path[len("/audio/"):])
-            base = os.path.realpath(AUDIO_DIR)
-            fpath = os.path.realpath(os.path.join(AUDIO_DIR, rel))
-            if os.path.commonpath([base, fpath]) == base and os.path.isfile(fpath):
-                ctype = _EXT_MIME.get(fpath.rsplit(".", 1)[-1].lower(), "application/octet-stream")
-                self._serve_file_range(fpath, ctype)
-            else:
-                self.send_error(404, "audio not found")
+            self._serve_audio(unquote(path[len("/audio/"):]))
             return
         # 视频文件以正确 mime 提供，保证 <video> 可播
         if path.startswith("/videos/"):
-            rel = unquote(path[len("/videos/"):])   # 中文文件名需先解码
-            base = os.path.realpath(VIDEO_DIR)
-            fpath = os.path.realpath(os.path.join(VIDEO_DIR, rel))
-            # 真实路径包含检查，防止 ../ 穿越到 videos 之外
-            if os.path.commonpath([base, fpath]) == base and os.path.isfile(fpath):
-                ctype = "video/mp4" if fpath.endswith(".mp4") else (
-                    "video/webm" if fpath.endswith(".webm") else "application/octet-stream")
-                # 旧实现把整个文件 f.read() 进内存再一次性写出：
-                # 一个 10 分钟 MP4 动辄数百 MB，两台设备同时拖进度条就能把服务端内存打满；
-                # 而且只宣告了 Accept-Ranges 却不处理 Range，Safari 里视频无法拖动/续播。
-                self._serve_file_range(fpath, ctype)
-                return
-            self.send_error(404)
+            self._serve_video(unquote(path[len("/videos/"):]))   # 中文文件名需先解码
+            return
+        if path == "/api/auth/me":
+            self._handle_auth_me()
+            return
+        if path == "/api/log/series":
+            self._handle_log_series(parsed)
+            return
+        if path == "/api/admin/users":
+            self._handle_admin_users()
             return
         if path == "/api/videos":
             self._handle_videos_list()
@@ -2424,6 +3283,32 @@ class MyHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            # 登录/注册是唯一免登录的写接口；其余全部要求已登录
+            if path == "/api/auth/login":
+                self._handle_auth_login()
+                return
+            if path == "/api/auth/register":
+                self._handle_auth_register()
+                return
+            if path == "/api/auth/logout":
+                self._handle_auth_logout()
+                return
+            if not self.current_user():
+                self._deny()
+                return
+            if path.startswith("/api/admin/"):
+                if path == "/api/admin/user/create":
+                    self._handle_admin_user_create()
+                    return
+                if path == "/api/admin/user/update":
+                    self._handle_admin_user_update()
+                    return
+                if path == "/api/admin/user/delete":
+                    self._handle_admin_user_delete()
+                    return
+                if path == "/api/admin/transfer":
+                    self._handle_admin_transfer()
+                    return
             if path == "/api/video/upload":
                 self._handle_video_upload(parsed)
                 return
@@ -2437,6 +3322,10 @@ class MyHandler(SimpleHTTPRequestHandler):
                 self._handle_log_delete(parsed)
                 return
             if path == "/api/config":
+                # 全局设置（录音是否放大保存）对所有设备生效，只允许管理员改
+                if self.current_user().get("role") != "admin":
+                    self._send_json({"ok": False, "err": "仅管理员可修改全局设置"}, 403)
+                    return
                 self._handle_config_set()
                 return
             super().do_POST()
@@ -2497,12 +3386,15 @@ if __name__ == "__main__":
     SSL_CONTEXT = ctx
     httpd = QuietHTTPServer(ADDR, MyHandler)
     init_db()
+    admin_uid = ensure_admin()  # 多用户：首次启动创建管理员 xxyxx
     migrate_json_pages_to_db()  # 旧分页 JSON → SQLite（成功后归档）
     normalize_audio_layout()    # 旧音频目录拍平为 logs/audio/年月日时分秒.后缀
     migrate_all_legacy_logs()   # 旧版日志（行写在 HTML 里）后台导入 SQLite
     backfill_locations_from_legacy()  # 旧页抬头里的历史定位地址回填数据库
+    adopt_orphan_records(admin_uid)   # 需求：现有录音数据全部归属管理员
     refresh_tag_shells()        # 按标签补齐每天独立日志页（每个标签日常 + 凌晨）
     refresh_shell_assets()      # 日志页 CSS/JS 加版本号，避免浏览器用旧脚本串标签
+    refresh_shell_markup()      # 日志页升级为带「当日波形 + 用户条」的新外壳
     refresh_shell_locations()   # 日志页抬头位置：从数据库回填（无定位显示 —）
     print(f'HTTPS server running on https://{ADDR[0]}:{ADDR[1]}（本机可访问 / 局域网可用）')
     print(f"每日噪声日志：{LOG_DIR}/noise_log_YYYY-MM-DD_<标签>.html（凌晨：…_<标签>_凌晨0100-0600.html）；记录库：{DB_PATH}；每页 {PAGE_SIZE} 条")

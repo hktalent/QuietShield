@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>登录 · QuietShield 噪声监测</title>
+<link href="css/1.css?v=20261207b" rel="stylesheet">
+<style>
+  body{padding:0}
+  .brandline{display:flex;align-items:center;gap:8px;justify-content:center;margin-bottom:12px}
+  .brandline h2{font-size:15px;font-weight:700}
+  .brandline .dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+</style>
+</head>
+<body>
+<div class="auth-wrap">
+  <div class="brandline"><span class="dot"></span><h2>QuietShield · 噪声监测台</h2></div>
+  <div class="auth-card">
+    <div class="auth-tabs">
+      <div class="auth-tab on" data-tab="login">登录</div>
+      <div class="auth-tab" data-tab="register">注册</div>
+    </div>
+    <div class="auth-field">
+      <label for="u">账号</label>
+      <input id="u" type="text" autocomplete="username" placeholder="3~32 位，可用中文" maxlength="32">
+    </div>
+    <div class="auth-field">
+      <label for="p">密码</label>
+      <div class="pw-wrap">
+        <input id="p" type="password" autocomplete="current-password" placeholder="至少 6 位">
+        <button type="button" class="pw-eye" id="eye" title="显示/隐藏密码">👁</button>
+      </div>
+    </div>
+    <div class="auth-field" id="p2wrap" hidden>
+      <label for="p2">确认密码</label>
+      <input id="p2" type="password" autocomplete="new-password" placeholder="再输一次">
+    </div>
+    <button type="button" class="auth-btn" id="go">登录</button>
+    <div class="auth-msg" id="msg"></div>
+    <div class="auth-note" id="note">
+      必须登录后才能查看录音与日志。没有账号？点上方「注册」即可自助创建（普通账号只能看到自己设备的记录）。
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var mode = "login";
+  var $ = function (id) { return document.getElementById(id); };
+  var next = "";
+  try {
+    next = new URLSearchParams(location.search).get("next") || "";
+  } catch (e) { next = ""; }
+  // 只接受站内相对地址，防止 next 被做成开放跳转
+  if (!/^\/[^\/\\]/.test(next)) next = "";
+
+  function setMsg(t, ok) {
+    var m = $("msg");
+    m.textContent = t || "";
+    m.className = "auth-msg" + (ok ? " ok" : "");
+  }
+
+  function setMode(m) {
+    mode = m;
+    Array.prototype.forEach.call(document.querySelectorAll(".auth-tab"), function (t) {
+      t.classList.toggle("on", t.getAttribute("data-tab") === m);
+    });
+    $("p2wrap").hidden = m !== "register";
+    $("go").textContent = m === "register" ? "注册并登录" : "登录";
+    $("p").setAttribute("autocomplete", m === "register" ? "new-password" : "current-password");
+    $("note").textContent = m === "register"
+      ? "注册后即自动登录。普通账号只能看到自己登录设备上报的录音；历史录音已归属管理员。"
+      : "必须登录后才能查看录音与日志。没有账号？点上方「注册」自助创建。";
+    setMsg("");
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll(".auth-tab"), function (t) {
+    t.onclick = function () { setMode(t.getAttribute("data-tab")); };
+  });
+
+  $("eye").onclick = function () {
+    var p = $("p");
+    p.type = p.type === "password" ? "text" : "password";
+    $("p2").type = p.type;
+  };
+
+  function submit() {
+    var u = ($("u").value || "").trim();
+    var p = $("p").value || "";
+    if (!u || !p) { setMsg("请填写账号和密码"); return; }
+    if (mode === "register") {
+      if (p.length < 6) { setMsg("密码至少 6 位"); return; }
+      if (p !== ($("p2").value || "")) { setMsg("两次输入的密码不一致"); return; }
+    }
+    var btn = $("go");
+    btn.disabled = true;
+    setMsg(mode === "register" ? "正在创建账号…" : "正在登录…", true);
+    fetch("/api/auth/" + (mode === "register" ? "register" : "login"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: u, password: p }),
+      cache: "no-store"
+    }).then(function (r) {
+      return r.json().catch(function () { return { ok: false, err: "HTTP " + r.status }; });
+    }).then(function (d) {
+      if (!d || !d.ok) throw new Error((d && d.err) || "操作失败");
+      setMsg("成功，正在进入…", true);
+      location.replace(next || "/index.html");
+    }).catch(function (e) {
+      setMsg(e.message || "操作失败");
+      btn.disabled = false;
+    });
+  }
+
+  $("go").onclick = submit;
+  ["u", "p", "p2"].forEach(function (id) {
+    $(id).addEventListener("keydown", function (e) { if (e.key === "Enter") submit(); });
+  });
+
+  // 已登录就直接进去，不必再看登录框
+  fetch("/api/auth/me", { cache: "no-store" }).then(function (r) {
+    return r.ok ? r.json() : null;
+  }).then(function (d) {
+    if (d && d.ok && d.user) location.replace(next || "/index.html");
+  }).catch(function () { });
+})();
+</script>
+</body>
+</html>

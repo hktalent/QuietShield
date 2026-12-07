@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>用户管理 · QuietShield</title>
+<link href="css/1.css?v=20261207b" rel="stylesheet">
+</head>
+<body>
+<div class="authbar" id="qsAuthBar"></div>
+
+<div class="admin-wrap">
+  <div class="admin-card">
+    <h1>账号与数据归属</h1>
+    <div class="admin-stats" id="stats">加载中…</div>
+    <div class="admin-hint">
+      普通账号登录后只能看到<strong>自己设备</strong>上报的录音与日志；管理员可看全部。
+      删除账号不会删录音——默认把这些录音转给当前管理员。
+    </div>
+  </div>
+
+  <div class="admin-card">
+    <h2>新增账号</h2>
+    <form class="admin-form" id="createForm" autocomplete="off">
+      <input id="cUser" placeholder="账号（3~32 位）" maxlength="32" required>
+      <input id="cPass" type="password" placeholder="密码（至少 6 位）" required>
+      <select id="cRole">
+        <option value="user">普通用户</option>
+        <option value="admin">管理员</option>
+      </select>
+      <button type="submit">创建</button>
+    </form>
+    <div class="admin-msg" id="cMsg"></div>
+  </div>
+
+  <div class="admin-card">
+    <h2>全部账号</h2>
+    <div class="tbl-scroll">
+      <table class="admin-tbl" id="userTbl">
+        <thead>
+          <tr><th>账号</th><th>角色</th><th>状态</th><th>录音</th><th>创建</th><th>最近登录</th><th>操作</th></tr>
+        </thead>
+        <tbody><tr><td colspan="7">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="admin-card">
+    <h2>转移录音归属</h2>
+    <form class="admin-form" id="moveForm">
+      <select id="fromUid"><option value="0">无主记录（历史数据）</option></select>
+      <span class="arrow">→</span>
+      <select id="toUid"></select>
+      <button type="submit">转移</button>
+    </form>
+    <div class="admin-msg" id="mMsg"></div>
+  </div>
+</div>
+
+<script src="js/auth-ui.js?v=20261207b"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var users = [];
+  var me = null;
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function post(url, body) {
+    return fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+      cache: "no-store"
+    }).then(function (r) { return r.json().catch(function () { return { ok: false, err: "HTTP " + r.status }; }); });
+  }
+
+  function msg(id, t, ok) {
+    var el = $(id);
+    el.textContent = t || "";
+    el.className = "admin-msg" + (ok ? " ok" : "");
+  }
+
+  function render() {
+    var tb = $("userTbl").querySelector("tbody");
+    tb.innerHTML = "";
+    users.forEach(function (u) {
+      var tr = document.createElement("tr");
+      var isMe = me && u.uid === me.uid;
+      tr.innerHTML =
+        "<td><strong>" + esc(u.username) + "</strong>" + (isMe ? ' <span class="tagme">我</span>' : "") + "</td>" +
+        '<td><span class="pill ' + (u.role === "admin" ? "pi-a" : "") + '">' + (u.role === "admin" ? "管理员" : "普通") + "</span></td>" +
+        '<td><span class="pill ' + (u.active ? "pi-on" : "pi-off") + '">' + (u.active ? "正常" : "已停用") + "</span></td>" +
+        "<td>" + (u.records || 0) + "</td>" +
+        '<td class="dim">' + esc((u.created_at || "").slice(0, 16)) + "</td>" +
+        '<td class="dim">' + esc((u.last_login || "—").slice(0, 16)) + "</td>" +
+        '<td class="ops">' +
+        '<button data-act="pw" data-uid="' + u.uid + '">改密</button>' +
+        '<button data-act="toggle" data-uid="' + u.uid + '">' + (u.active ? "停用" : "启用") + "</button>" +
+        '<button data-act="role" data-uid="' + u.uid + '">' + (u.role === "admin" ? "降为普通" : "设为管理员") + "</button>" +
+        '<button class="danger" data-act="del" data-uid="' + u.uid + '">删除</button>' +
+        "</td>";
+      tb.appendChild(tr);
+    });
+
+    // 转移下拉
+    var f = $("fromUid"), t = $("toUid");
+    var keepF = f.value, keepT = t.value;
+    f.innerHTML = '<option value="0">无主记录（历史数据）</option>';
+    t.innerHTML = "";
+    users.forEach(function (u) {
+      f.insertAdjacentHTML("beforeend", '<option value="' + u.uid + '">' + esc(u.username) + "（" + (u.records || 0) + " 条）</option>");
+      t.insertAdjacentHTML("beforeend", '<option value="' + u.uid + '">' + esc(u.username) + "</option>");
+    });
+    f.value = keepF; t.value = keepT;
+    var adm = users.filter(function (u) { return u.role === "admin"; })[0];
+    if (adm && !keepT) t.value = adm.uid;
+  }
+
+  function load() {
+    fetch("/api/admin/users", { cache: "no-store" }).then(function (r) {
+      if (r.status === 403) throw new Error("当前账号不是管理员，无权访问此页");
+      if (!r.ok) throw new Error("加载失败 HTTP " + r.status);
+      return r.json();
+    }).then(function (d) {
+      users = d.users || [];
+      me = window.QS_USER || null;
+      var total = d.total_all || 0;
+      var own = 0;
+      users.forEach(function (u) { if (u.role === "admin") own += u.records || 0; });
+      $("stats").innerHTML =
+        "<span>账号 <b>" + users.length + "</b> 个</span>" +
+        "<span>录音记录 <b>" + total + "</b> 条</span>" +
+        "<span>管理员名下 <b>" + own + "</b> 条</span>" +
+        (total - own > 0 ? '<span class="warn">另有 <b>' + (total - own) + "</b> 条在普通账号或无主</span>" : "");
+      render();
+    }).catch(function (e) {
+      $("userTbl").querySelector("tbody").innerHTML =
+        '<tr><td colspan="7" class="dim">' + esc(e.message) + "</td></tr>";
+      $("stats").textContent = e.message;
+    });
+  }
+
+  // 等 auth-ui 把当前用户注入后再加载，避免 me 为空
+  document.addEventListener("qs:user", function (e) { me = e.detail; load(); });
+  if (window.QS_USER) { me = window.QS_USER; load(); }
+  else setTimeout(function () { if (!users.length) load(); }, 600);
+
+  $("createForm").onsubmit = function (ev) {
+    ev.preventDefault();
+    post("/api/admin/user/create", {
+      username: $("cUser").value.trim(),
+      password: $("cPass").value,
+      role: $("cRole").value
+    }).then(function (d) {
+      if (!d.ok) throw new Error(d.err || "创建失败");
+      msg("cMsg", "已创建账号：" + $("cUser").value.trim(), true);
+      $("cUser").value = ""; $("cPass").value = "";
+      load();
+    }).catch(function (e) { msg("cMsg", e.message); });
+  };
+
+  $("userTbl").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-act]");
+    if (!btn) return;
+    var uid = parseInt(btn.getAttribute("data-uid"), 10);
+    var u = users.filter(function (x) { return x.uid === uid; })[0];
+    if (!u) return;
+    var act = btn.getAttribute("data-act");
+
+    if (act === "pw") {
+      var pw = window.prompt("给「" + u.username + "」设置新密码（至少 6 位）：", "");
+      if (!pw) return;
+      post("/api/admin/user/update", { uid: uid, password: pw }).then(function (d) {
+        alert(d.ok ? "密码已更新，该账号的旧登录已失效" : (d.err || "修改失败"));
+      });
+      return;
+    }
+    if (act === "toggle") {
+      post("/api/admin/user/update", { uid: uid, active: !u.active }).then(function (d) {
+        if (!d.ok) alert(d.err || "操作失败");
+        load();
+      });
+      return;
+    }
+    if (act === "role") {
+      var to = u.role === "admin" ? "user" : "admin";
+      post("/api/admin/user/update", { uid: uid, role: to }).then(function (d) {
+        if (!d.ok) alert(d.err || "操作失败");
+        load();
+      });
+      return;
+    }
+    if (act === "del") {
+      if (!confirm("删除账号「" + u.username + "」？\n其 " + (u.records || 0) + " 条录音会转给当前管理员，录音本身不删除。")) return;
+      post("/api/admin/user/delete", { uid: uid }).then(function (d) {
+        if (!d.ok) { alert(d.err || "删除失败"); return; }
+        alert("已删除，转移 " + (d.moved || 0) + " 条录音");
+        load();
+      });
+    }
+  });
+
+  $("moveForm").onsubmit = function (ev) {
+    ev.preventDefault();
+    var from = parseInt($("fromUid").value, 10);
+    var to = parseInt($("toUid").value, 10);
+    if (from === to) { msg("mMsg", "来源和接收人不能是同一个"); return; }
+    if (!confirm("确认把这些录音转给接收人？此操作会改变数据归属。")) return;
+    post("/api/admin/transfer", { from_uid: from, to_uid: to }).then(function (d) {
+      if (!d.ok) throw new Error(d.err || "转移失败");
+      msg("mMsg", "已转移 " + (d.moved || 0) + " 条录音", true);
+      load();
+    }).catch(function (e) { msg("mMsg", e.message); });
+  };
+})();
+</script>
+</body>
+</html>
