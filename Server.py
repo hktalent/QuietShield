@@ -18,6 +18,7 @@ import base64
 import zipfile
 import shutil
 from http.cookies import SimpleCookie
+from functools import partial
 import user_agents  # 解析 User-Agent → 可读的设备/系统（如 iOS 12.0 iPhone）
 import threading
 from datetime import datetime
@@ -40,11 +41,21 @@ AMAP_KEY = os.environ.get("QuietShield", "").strip()
 _regeo_cache = {}
 _REGO_FAIL_TTL = 60                # 高德返回但无地址时只缓存 60 秒，客户端会持续重试
 
-ADDR = ('0.0.0.0', 8808)
+# 监听地址：默认 0.0.0.0:8808；QS_PORT 可在本机另起一个测试实例（不影响在跑的生产实例）
+ADDR = ('0.0.0.0', int(os.environ.get("QS_PORT") or 8808))
+# 站点根目录：静态文件一律以它为界，禁止把 .git / server.key / logs.db 之类暴露出去
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = "logs"
 VIDEO_DIR = "videos"
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(VIDEO_DIR, exist_ok=True)
+
+# 请求体上限（默认值，具体接口可传更小的值）：超过直接 413，不读进内存
+MAX_POST_BODY = 32 * 1024 * 1024
+# 单次证据包导出的记录条数上限：一条内嵌音频的记录在 HTML 里约 300~400KB，
+# 上万条会生成上百 MB 字符串并把单线程服务卡死（历史事故：单日 1830 条 → 727MB / 24 秒）
+EXPORT_MAX_RECORDS = 4000
+EXPORT_MAX_DAYS = 62
 
 # 全局写锁：确保同设备并发分片落盘不交错
 _io_lock = threading.Lock()
@@ -1099,6 +1110,33 @@ def kill_user_sessions(uid):
             con.close()
 
 
+_REG_LOCK = threading.Lock()
+_REG_HITS = {}          # ip -> [时间戳...]
+REG_PER_IP_HOUR = 5     # 每个 IP 每小时最多注册 5 个账号（防刷号占库）
+
+
+def _register_allowed(ip):
+    """注册限速：返回 True 表示放行"""
+    now = time.time()
+    with _REG_LOCK:
+        hits = [t for t in _REG_HITS.get(ip, []) if now - t < 3600]
+        if len(hits) >= REG_PER_IP_HOUR:
+            _REG_HITS[ip] = hits
+            return False
+        hits.append(now)
+        _REG_HITS[ip] = hits
+        return True
+
+
+def _prune_login_fails():
+    """登录失败表按时间清理，避免被随机账号名撑爆内存"""
+    now = time.time()
+    with _LOGIN_FAIL_LOCK:
+        for k, (n, ts) in list(_LOGIN_FAILS.items()):
+            if now - ts > _LOGIN_LOCK_SEC * 4:
+                _LOGIN_FAILS.pop(k, None)
+
+
 def _login_locked(key):
     with _LOGIN_FAIL_LOCK:
         rec = _LOGIN_FAILS.get(key)
@@ -1187,6 +1225,20 @@ def _record_values(date, rec):
 _INSERT_SQL = """INSERT OR REPLACE INTO records
 (ts,date,hour,t,stamp,tag,dur,peak,audio,mime,ip,ua,ua_raw,addr,lat,lon,loc_title,uid)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+
+
+def record_owner_by_ts(ts):
+    """查某条 ts 记录的归属：返回 (uid, 是否存在)。uid 可能为 None（历史无主记录）"""
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            row = con.execute("SELECT uid FROM records WHERE ts=?", (str(ts),)).fetchone()
+        finally:
+            con.close()
+    if not row:
+        return None, False
+    return (int(row["uid"]) if row["uid"] is not None else None), True
 
 
 def append_log_record(date, record):
@@ -1356,6 +1408,25 @@ def query_export_count(date, early=False, tag="", uid=None):
         try:
             return con.execute(
                 f"SELECT COUNT(*) FROM records WHERE {where}", args).fetchone()[0]
+        finally:
+            con.close()
+
+
+def count_export_records(start, end, tag="", uid=None):
+    """日期范围内可导出的记录数（有录音且峰值 > 0）—— 导出前的容量闸门"""
+    init_db()
+    where, args = "date>=? AND date<=?", [start, end]
+    if tag:
+        where += " AND tag=?"
+        args.append(tag)
+    if uid is not None:
+        where += " AND uid=?"
+        args.append(int(uid))
+    where += " AND audio<>'' AND peak IS NOT NULL AND peak>0"
+    with _db_lock:
+        con = _db_conn()
+        try:
+            return int(con.execute(f"SELECT COUNT(*) FROM records WHERE {where}", args).fetchone()[0])
         finally:
             con.close()
 
@@ -2231,6 +2302,10 @@ class MyHandler(SimpleHTTPRequestHandler):
         if path.endswith((".html", ".css", ".js", ".json")) and not path.startswith("/api/"):
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
             self.send_header("Pragma", "no-cache")
+        # 基础加固：不猜类型（防把 .db 当 HTML 渲染）、不许被别的站 iframe 套住
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
         self._set_cors()
         super().end_headers()
 
@@ -2240,13 +2315,28 @@ class MyHandler(SimpleHTTPRequestHandler):
         self._cors_sent = False
         super().send_response(*args, **kwargs)
 
+    # 只对"页面自己所在的源"放行跨源读：以前一律 `Access-Control-Allow-Origin: *`，
+    # 等于告诉任何网站都可以来读我们的接口（Cookie 有 SameSite 兜着，但毫无必要）。
     def _set_cors(self):
         if getattr(self, "_cors_sent", False):
             return
         self._cors_sent = True
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return                      # 同源请求（绝大多数）根本不需要 CORS 头
+        try:
+            o = urlparse(origin)
+            same = (o.scheme in ("https", "http")
+                    and o.netloc == (self.headers.get("Host") or ""))
+        except Exception:
+            same = False
+        if not same:
+            return                      # 其它源一律不给 ACAO，浏览器会直接拦掉响应
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Credentials", "true")
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "POST,GET,OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -2489,6 +2579,7 @@ class MyHandler(SimpleHTTPRequestHandler):
         name = str(payload.get("username") or "").strip()
         pw = str(payload.get("password") or "")
         key = f"{self.client_address[0]}|{name.lower()}"
+        _prune_login_fails()
         left = _login_locked(key)
         if left:
             self._send_json({"ok": False, "err": f"尝试次数过多，请 {left} 秒后再试"}, 429)
@@ -2522,6 +2613,9 @@ class MyHandler(SimpleHTTPRequestHandler):
         payload = self._read_json_body()
         name = str(payload.get("username") or "").strip()
         pw = str(payload.get("password") or "")
+        if not _register_allowed(self.client_address[0]):
+            self._send_json({"ok": False, "err": "注册过于频繁，请稍后再试"}, 429)
+            return
         try:
             uid = create_user(name, pw, role="user")
         except ValueError as e:
@@ -2718,7 +2812,10 @@ class MyHandler(SimpleHTTPRequestHandler):
         except Exception:
             seg_index = 0
 
-        length = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            length = 0
         if length <= 0:
             self._send_json({"ok": False, "err": "empty body"}, 400)
             return
@@ -2732,17 +2829,28 @@ class MyHandler(SimpleHTTPRequestHandler):
         fpath = os.path.join(dev_dir, fname)
 
         me = self.current_user()
+        owner_file = os.path.join(dev_dir, ".owner")
         with _io_lock:
             os.makedirs(dev_dir, exist_ok=True)
             # 设备目录归属：只在首次上传时写入，之后不再改动，
             # 避免同一台设备换账号后旧录像被别人接管（管理员始终可见全部）
-            owner_file = os.path.join(dev_dir, ".owner")
             if me and not os.path.exists(owner_file):
                 try:
                     with open(owner_file, "w", encoding="utf-8") as f:
                         f.write(str(me["uid"]))
                 except OSError:
                     pass
+            # 写权限校验：别人的设备目录不许往里塞文件（否则可以污染/塞满对方录像）
+            if me and me.get("role") != "admin" and os.path.exists(owner_file):
+                try:
+                    with open(owner_file, "r", encoding="utf-8") as f:
+                        _dev_owner = int(f.read().strip() or "-1")
+                except Exception:
+                    _dev_owner = None
+                if _dev_owner is not None and _dev_owner != int(me["uid"]):
+                    self.close_connection = True   # 未读的请求体不再收，免得连接状态错乱
+                    self._send_json({"ok": False, "err": "无权写入该设备目录"}, 403)
+                    return
 
         # 不把整个分片读进内存（一次 30 秒 720p 约 10MB，多设备并发就是内存尖峰），
         # 直接分块落盘到 .part，写完再原子改名；同时放宽本次连接的读超时。
@@ -2783,8 +2891,9 @@ class MyHandler(SimpleHTTPRequestHandler):
         self.wfile.write(resp.encode("utf-8"))
 
     def _handle_video_finalize(self, parsed):
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length > 0 else b""
+        body = self._read_body_capped(256 * 1024, "finalize 请求体过大")
+        if body is None:
+            return
         try:
             payload = json.loads(body.decode("utf-8"))
         except Exception:
@@ -2964,6 +3073,12 @@ class MyHandler(SimpleHTTPRequestHandler):
                 self.client_address[0], g("s", 12), g("c", 6), g("n", 6),
                 g("p", 10), g("sec", 3), g("m", 120), g("ua", 60))
             path = os.path.join(LOG_DIR, "gps_diag.log")
+            # 限长：诊断日志只是排查用，超过 2MB 就滚一份 .1，别让它无声涨到几个 G
+            try:
+                if os.path.exists(path) and os.path.getsize(path) > 2 * 1024 * 1024:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
             with open(path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except Exception as e:
@@ -3008,8 +3123,24 @@ class MyHandler(SimpleHTTPRequestHandler):
             return
         if start > end:
             start, end = end, start
+        try:
+            span = (datetime.strptime(end, "%Y-%m-%d") - datetime.strptime(start, "%Y-%m-%d")).days
+        except ValueError:
+            self.send_error(400, "date invalid")
+            return
+        if span > EXPORT_MAX_DAYS:
+            self._send_json({"ok": False, "err": f"一次最多导出 {EXPORT_MAX_DAYS} 天，请分段导出"}, 400)
+            return
         tag = q.get("tag", [""])[0]
-        doc, count = build_evidence_html(start, end, tag, _uid_scope(self.current_user()))
+        scope = _uid_scope(self.current_user())
+        # 先数条数：证据包要把每条录音 base64 内嵌，条数不设限会把内存和单线程服务拖死
+        n_rec = count_export_records(start, end, tag, scope)
+        if n_rec > EXPORT_MAX_RECORDS:
+            self._send_json({"ok": False, "err":
+                             f"该范围有 {n_rec} 条带录音的记录，超过单次 {EXPORT_MAX_RECORDS} 条上限，"
+                             "请按天或按标签分别导出"}, 413)
+            return
+        doc, count = build_evidence_html(start, end, tag, scope)
         os.makedirs(EXPORT_DIR, exist_ok=True)
         tag_part = ("_" + safe_token(tag, fallback="")) if tag else ""
         fname = (f"noise_evidence_{start}_{end}{tag_part}_"
@@ -3134,9 +3265,19 @@ class MyHandler(SimpleHTTPRequestHandler):
         self.wfile.write(json.dumps({"ok": True, "sessions": sessions}).encode("utf-8"))
 
     def _handle_noise_log(self):
-        length = int(self.headers["Content-Length"])
-        body = self.rfile.read(length)
-        payload = json.loads(body.decode("utf-8"))
+        # 正常一条记录：录音 dataURL ≤16MB，加 JSON 包装远小于 32MB；
+        # 旧实现按 Content-Length 无上限 read，一个伪造的超大包就能吃满内存。
+        body = self._read_body_capped(MAX_POST_BODY, "记录过大（疑似辅助缓冲失控）")
+        if body is None:
+            return
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            self._send_json({"ok": False, "err": "JSON 解析失败"}, 400)
+            return
+        if not isinstance(payload, dict):
+            self._send_json({"ok": False, "err": "payload 必须是对象"}, 400)
+            return
 
         remote_ip = self.client_address[0]
         ua_raw = self.headers.get("User-Agent", "")
@@ -3159,8 +3300,15 @@ class MyHandler(SimpleHTTPRequestHandler):
         mime = extract_mime_from_dataurl(audio_raw) or "audio/webm"
 
         timeText = str(payload.get("timeText", "") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        ts = str(payload.get("timeTs", ""))
         stamp = _stamp_from_time_text(timeText)
+        ts = str(payload.get("timeTs", "") or "").strip()
+        # ts 是主键：空串会让每一次"没带 timeTs"的上报都互相覆盖，
+        # 还会在日志页里留下一条 1970/空时间的幽灵记录。缺失时用记录时间兜底。
+        if not re.match(r"^\d{6,20}$", ts):
+            try:
+                ts = str(int(datetime.strptime(stamp, "%Y%m%d_%H%M%S").timestamp() * 1000))
+            except Exception:
+                ts = str(int(time.time() * 1000))
         # 事件归属日期按「记录自身的时间」判定，而不是上报时刻：
         # 23:59 触发、00:01 才上传的记录，旧实现会被写进第二天的日志页，
         # 导致「昨天」页面永远缺最后一条、今天页面多出一条。
@@ -3186,6 +3334,15 @@ class MyHandler(SimpleHTTPRequestHandler):
         loc_line = address or ("" if lat_raw is None and lon_raw is None else coords)
 
         me = self.current_user()
+        # 越权覆盖防护：records.ts 是主键且写入用 INSERT OR REPLACE，
+        # 任何人只要猜中别人的 ts（毫秒时间戳）就能把那条记录覆盖成自己的
+        # （顺带把对方的录音引用洗掉）。这里发现 ts 属于别人就直接拒绝。
+        if ts:
+            owner_uid, exists = record_owner_by_ts(ts)
+            if exists and (owner_uid is None or owner_uid != (me["uid"] if me else None)):
+                print(f"[拒写] ts={ts} 已属于 uid={owner_uid}，拒绝被 uid={me['uid'] if me else None} 覆盖")
+                self._send_json({"ok": False, "err": "记录冲突"}, 409)
+                return
         record = {
             "uid": me["uid"] if me else None,   # 录音归属：谁登录上报就归谁（历史数据在启动时统一划给管理员）
             "t": timeText,
@@ -3226,11 +3383,14 @@ class MyHandler(SimpleHTTPRequestHandler):
         """删除日志记录，POST /api/log/del
         单个：{"timeTs": "..."}；批量：{"timeTsList": ["...", "..."]}
         批量删除同时联动删除音频文件与旧版 noise_log_*.html 里的对应行。"""
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length)
+        body = self._read_body_capped(1024 * 1024, "删除请求体过大")
+        if body is None:
+            return
         try:
-            payload = json.loads(body.decode("utf-8"))
+            payload = json.loads(body.decode("utf-8") or "{}")
         except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
             payload = {}
 
         ts_list = []
@@ -3264,6 +3424,10 @@ class MyHandler(SimpleHTTPRequestHandler):
                             content = f.read()
                     except Exception:
                         continue
+                    # 分页外壳里没有 <tr>，跳过可以省掉一次整文件写盘；
+                    # 也避免普通账号顺着 ts 去改写别人的旧页行
+                    if SHELL_MARK in content[:400]:
+                        continue
                     newc, n = pat.subn("", content)
                     if n:
                         try:
@@ -3282,20 +3446,50 @@ class MyHandler(SimpleHTTPRequestHandler):
         }, ensure_ascii=False).encode("utf-8"))
 
     def _send_json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self._set_cors()
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+        self.wfile.write(data)
+
+    # ---------------- 请求体读取（统一限长） ----------------
+    def _read_body_capped(self, max_bytes=MAX_POST_BODY, msg="请求体过大"):
+        """按 Content-Length 读请求体：缺失/非法/超限一律先回错误再断开，
+        绝不把不确定大小的包读进内存（旧实现在 /api/log 上是无上限 read）。"""
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            length = -1
+        if length < 0:
+            self._send_json({"ok": False, "err": "Content-Length 无效"}, 400)
+            return None
+        if length > max_bytes:
+            self.close_connection = True
+            self._send_json({"ok": False, "err": msg}, 413)
+            return None
+        if length == 0:
+            return b""
+        try:
+            data = self.rfile.read(length)
+        except Exception:
+            return None
+        if len(data) != length:
+            self._send_json({"ok": False, "err": "请求体不完整"}, 400)
+            return None
+        return data
 
     def _handle_config_get(self):
         self._send_json({"ok": True, **load_settings()})
 
     def _handle_config_set(self):
-        length = int(self.headers.get("Content-Length", 0))
+        body = self._read_body_capped(64 * 1024, "配置请求体过大")
+        if body is None:
+            return
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            payload = json.loads(body.decode("utf-8") or "{}")
         except Exception:
             payload = {}
         settings = save_settings(payload if isinstance(payload, dict) else {})
@@ -3305,6 +3499,41 @@ class MyHandler(SimpleHTTPRequestHandler):
     PUBLIC_PREFIX = ("/css/", "/js/", "/favicon")
     PUBLIC_PATHS = ("/login.html",)
 
+    # 静态文件白名单：只放行"页面/样式/脚本/图标/证据包"，其它一律 404。
+    # 旧实现把整个进程工作目录当站点根丢给 SimpleHTTPRequestHandler，
+    # 于是 https://host/server.key（TLS 私钥）、/logs/logs.db（全部记录+密码哈希+会话）、
+    # /Server.py（源码）、/.git/config 全部无需登录即可下载。
+    STATIC_EXT_OK = {".html", ".css", ".js", ".png", ".svg", ".ico", ".webmanifest",
+                     ".jpg", ".jpeg", ".webp", ".gif", ".woff", ".woff2", ".ttf"}
+    STATIC_DIR_OK = {"css", "js", "img", "assets", "favicon"}
+
+    def _static_allowed(self, path):
+        raw = unquote(path or "")
+        if "\x00" in raw or "\\" in raw:
+            return False
+        parts = [x for x in raw.split("/") if x]
+        if not parts:
+            return False
+        if any(x in (".", "..") or x.startswith(".") for x in parts):
+            return False          # 隐藏文件 / 上级目录：.git、.owner、.env 一律不给
+        ext = os.path.splitext(raw.lower())[1]
+        if ext == ".zip":
+            # 打包好的离线证据包只允许出现在 /logs/exports/ 下（归属由 _page_allowed 校验）
+            return len(parts) >= 3 and parts[0] == "logs" and parts[1] == "exports"
+        if ext not in self.STATIC_EXT_OK:
+            return False          # .db/.key/.crt/.py/.sh/.json 等一律挡掉
+        if len(parts) == 1:
+            return True           # 根目录页面
+        top = parts[0]
+        if top in self.STATIC_DIR_OK:
+            return True
+        if top == "logs":
+            # logs 下只给：日志外壳页 noise_log_*.html、证据包 /logs/exports/*（归属另行校验）
+            if len(parts) >= 3 and parts[1] == "exports" and ext in (".html", ".zip"):
+                return True
+            return ext == ".html" and parts[-1].startswith("noise_log_")
+        return False
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
@@ -3313,8 +3542,13 @@ class MyHandler(SimpleHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        # 样式与脚本放行：它们不含用户数据，放行也能让登录页正常渲染
+        # 样式与脚本放行：它们不含用户数据，放行也能让登录页正常渲染。
+        # 注意必须先过白名单：/js/ 前缀的放行曾让 `/js/%2e%2e/%2e%2e/server.key`
+        # 绕过登录直接把 TLS 私钥交出去（simple — 前缀放行 + 路径穿越）。
         if path.startswith(self.PUBLIC_PREFIX):
+            if not self._static_allowed(path):
+                self.send_error(404, "not found")
+                return
             super().do_GET()
             return
         # 根路径统一进监测台（否则会列出目录，泄露 logs/videos 结构）
@@ -3324,19 +3558,22 @@ class MyHandler(SimpleHTTPRequestHandler):
         user = self.current_user()
         # 页面（含日志页、证据导出页）必须登录；未登录跳登录页并记住原地址
         is_page = path.endswith(".html")
-        if is_page and path not in self.PUBLIC_PATHS:
+        is_export = path.startswith("/logs/exports/")
+        # 日志页与导出物（含 .zip 离线证据包）必须登录：以前只对 .html 卡登录，
+        # 结果 /logs/exports/*.zip 谁都能直接下走全部录音。
+        if (is_page and path not in self.PUBLIC_PATHS) or is_export:
             if not user:
                 self._redirect_login()
                 return
-        # 已登录还要看归属：日志页 / 导出的证据包只给数据主人（管理员不受限）
-        if user and (is_page or path.startswith("/logs/exports/")) and not self._page_allowed(path, user):
-            self._deny_page()
-            return
-        # 目录浏览一律不给：否则普通账号能翻出全部日志文件名（日期+标签）和导出物
-        if path.endswith("/") and not path.startswith(self.PUBLIC_PREFIX):
-            if not user or user.get("role") != "admin":
-                self._deny_page("不允许浏览目录")
+            # 已登录还要看归属：日志页 / 导出物只给数据主人（管理员不受限）
+            if not self._page_allowed(path, user):
+                self._deny_page()
                 return
+        # 目录浏览一律不给（管理员也不给）：目录列表会泄露全部日志文件名、标签与导出物，
+        # 需要列表就用 /api/log/files、/api/videos
+        if path.endswith("/"):
+            self._deny_page("不允许浏览目录")
+            return
         # 接口与媒体：未登录直接 401（前端据此跳登录页）
         if (path.startswith("/api/") and path not in ("/api/auth/login", "/api/auth/register")) \
                 or path.startswith(("/audio/", "/videos/")):
@@ -3386,6 +3623,9 @@ class MyHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/config":
             self._handle_config_get()
+            return
+        if not self._static_allowed(path):
+            self.send_error(404, "not found")
             return
         super().do_GET()
 
@@ -3440,13 +3680,9 @@ class MyHandler(SimpleHTTPRequestHandler):
                 return
             super().do_POST()
         except Exception as e:
-            traceback.print_exc()
+            traceback.print_exc()          # 详细堆栈只进服务端日志
             try:
-                self.send_response(500)
-                self._set_cors()
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"ok": False, "err": str(e)}).encode("utf-8"))
+                self._send_json({"ok": False, "err": "服务端内部错误"}, 500)
             except Exception:
                 pass
 
@@ -3494,7 +3730,7 @@ if __name__ == "__main__":
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile="server.crt", keyfile="server.key")
     SSL_CONTEXT = ctx
-    httpd = QuietHTTPServer(ADDR, MyHandler)
+    httpd = QuietHTTPServer(ADDR, partial(MyHandler, directory=BASE_DIR))
     init_db()
     admin_uid = ensure_admin()  # 多用户：首次启动创建管理员 xxyxx
     migrate_json_pages_to_db()  # 旧分页 JSON → SQLite（成功后归档）
