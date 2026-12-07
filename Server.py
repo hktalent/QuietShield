@@ -1131,6 +1131,42 @@ def _uid_scope(user):
     return int(user.get("uid") or 0)
 
 
+def user_has_log_scope(date, tag="", early=False, uid=None):
+    """普通用户在某个日志范围（日期/标签/凌晨段）内是否有记录。
+    uid=None 表示管理员视角，恒为 True。页面级归属校验与导出列表都用它。"""
+    if uid is None:
+        return True
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(date or "")):
+        return False
+    init_db()
+    where, args = _log_where(date, early, tag, uid)
+    with _db_lock:
+        con = _db_conn()
+        try:
+            row = con.execute(f"SELECT 1 FROM records WHERE {where} LIMIT 1", args).fetchone()
+        finally:
+            con.close()
+    return bool(row)
+
+
+def export_owner(path):
+    """导出物的归属 uid（同目录 sidecar 文件 .owner）；没有 sidecar 返回 None（视为管理员生成）"""
+    try:
+        with open(str(path) + ".owner", "r", encoding="utf-8") as f:
+            return int((f.read() or "").strip() or 0)
+    except (OSError, ValueError):
+        return None
+
+
+def mark_export_owner(path, uid):
+    """记录导出物是谁生成的，供普通用户下载时的归属校验"""
+    try:
+        with open(str(path) + ".owner", "w", encoding="utf-8") as f:
+            f.write(str(int(uid)))
+    except OSError:
+        pass
+
+
 def _record_values(date, rec):
     """记录 dict → 数据库一行（顺序与 INSERT 列一致）"""
     hour = _record_hour(rec)
@@ -1575,9 +1611,10 @@ def build_offline_log_zip(stem, uid=None):
     return zip_path, len(recs), len(audio_map)
 
 
-def list_log_html_stems():
+def list_log_html_stems(uid=None):
     """logs/ 下所有日志 HTML 的名称（去掉 .html），按日期倒序、标签升序。
-    每个条目带 date/tag/early/count，供导出界面按日期与标签分组显示。"""
+    每个条目带 date/tag/early/count，供导出界面按日期与标签分组显示。
+    uid 给定时（普通用户）只返回其名下有记录的日志，count 也只算他自己的。"""
     try:
         names = sorted(os.listdir(LOG_DIR))
     except OSError:
@@ -1595,9 +1632,11 @@ def list_log_html_stems():
             continue
         date, tag, early = parsed
         try:
-            count = query_export_count(date, early, tag)
+            count = query_export_count(date, early, tag, uid)
         except Exception:
             count = 0
+        if uid is not None and count <= 0:
+            continue      # 普通用户看不到别人的日志页（也看不到别人有哪些天）
         items.append({"name": stem, "date": date, "tag": tag, "early": early, "count": count})
     items.sort(key=lambda x: (x["tag"], x["early"], x["name"]))
     items.sort(key=lambda x: x["date"], reverse=True)
@@ -2309,6 +2348,55 @@ class MyHandler(SimpleHTTPRequestHandler):
             return None
         return u
 
+    def _page_allowed(self, path, user):
+        """页面/导出物的归属校验：普通账号只能打开自己有记录的日志页、自己生成的证据包。
+        管理员全部放行；其它页面（index/回顾/登录/管理）不在这里管。"""
+        if not user:
+            return False
+        if user.get("role") == "admin":
+            return True
+        uid = int(user.get("uid") or 0)
+        rel = unquote(path).lstrip("/")
+        base = os.path.basename(rel)
+        # 导出的证据 HTML / ZIP：只认生成者本人
+        if rel.startswith("logs/exports/"):
+            full = os.path.join(LOG_DIR, "exports", base)
+            if not os.path.isfile(full):
+                return True          # 不存在就交给静态处理去回 404
+            # 没有归属文件的历史导出物按管理员产物处理，普通账号一律不给
+            return export_owner(full) == uid
+        # 日志页 logs/noise_log_日期[_标签][_凌晨].html：按日期/标签/时段判断有没有他的记录
+        if rel.startswith("logs/") and base.startswith("noise_log_") and base.endswith(".html"):
+            parsed = parse_log_stem(base[:-5])
+            if not parsed:
+                return False
+            date, tag, early = parsed
+            return user_has_log_scope(date, tag, early, uid)
+        return True
+
+    def _deny_page(self, msg="该日志不属于当前账号"):
+        """403 页面（HTML 请求用，避免把人跳到登录页造成误解）"""
+        body = (
+            "<!DOCTYPE html><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>无权访问 · QuietShield</title>"
+            "<style>body{background:#0A1016;color:#E6EDF3;font:14px/1.7 -apple-system,PingFang SC,sans-serif;"
+            "display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:20px}"
+            "div{max-width:420px;text-align:center}b{display:block;font-size:16px;margin-bottom:6px}"
+            "p{color:#8697A8;font-size:12px;margin:0 0 14px}"
+            "a{color:#22D3EE;text-decoration:none;border:1px solid rgba(34,211,238,.45);"
+            "padding:7px 14px;border-radius:7px;font-size:12px}</style>"
+            f"<div><b>403 · 无权访问</b><p>{html.escape(msg)}</p>"
+            "<a href='/index.html'>返回监测台</a></div>")
+        data = body.encode("utf-8")
+        self.send_response(403)
+        self._set_cors()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _audio_owner(self, url):
         """音频 URL → 归属 uid；查不到（孤儿文件）返回 None"""
         try:
@@ -2930,6 +3018,9 @@ class MyHandler(SimpleHTTPRequestHandler):
         with _io_lock:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(doc)
+            me = self.current_user()
+            if me:
+                mark_export_owner(path, me["uid"])
         self.send_response(200)
         self._set_cors()
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2942,7 +3033,7 @@ class MyHandler(SimpleHTTPRequestHandler):
     def _handle_log_files(self):
         """GET /api/log/files —— logs/ 下的日志 HTML 名称（不含 .html），供导出界面列出"""
         try:
-            self._send_json({"ok": True, "files": list_log_html_stems()})
+            self._send_json({"ok": True, "files": list_log_html_stems(_uid_scope(self.current_user()))})
         except Exception as e:
             self._send_json({"ok": False, "err": str(e)}, 500)
 
@@ -2951,12 +3042,22 @@ class MyHandler(SimpleHTTPRequestHandler):
         将该日志打包为离线证据 ZIP（index.html + js + json + audio），返回下载地址"""
         q = parse_qs(parsed.query)
         name = q.get("name", [""])[0]
+        scoped = _uid_scope(self.current_user())
+        parsed_stem = parse_log_stem(name)
+        if scoped is not None:
+            # 普通账号只能打包自己有记录的日志；否则连「这个日志存不存在」都不告诉他
+            if not parsed_stem or not user_has_log_scope(parsed_stem[0], parsed_stem[1], parsed_stem[2], scoped):
+                self._send_json({"ok": False, "err": "该日志不属于当前账号"}, 403)
+                return
         try:
-            res = build_offline_log_zip(name, _uid_scope(self.current_user()))
+            res = build_offline_log_zip(name, scoped)
             if not res:
                 self._send_json({"ok": False, "err": "日志名称无效"}, 400)
                 return
             path, count, n_audio = res
+            me = self.current_user()
+            if me:
+                mark_export_owner(path, me["uid"])
             self._send_json({
                 "ok": True, "count": count, "audio": n_audio,
                 "url": f"/logs/exports/{os.path.basename(path)}",
@@ -3226,6 +3327,15 @@ class MyHandler(SimpleHTTPRequestHandler):
         if is_page and path not in self.PUBLIC_PATHS:
             if not user:
                 self._redirect_login()
+                return
+        # 已登录还要看归属：日志页 / 导出的证据包只给数据主人（管理员不受限）
+        if user and (is_page or path.startswith("/logs/exports/")) and not self._page_allowed(path, user):
+            self._deny_page()
+            return
+        # 目录浏览一律不给：否则普通账号能翻出全部日志文件名（日期+标签）和导出物
+        if path.endswith("/") and not path.startswith(self.PUBLIC_PREFIX):
+            if not user or user.get("role") != "admin":
+                self._deny_page("不允许浏览目录")
                 return
         # 接口与媒体：未登录直接 401（前端据此跳登录页）
         if (path.startswith("/api/") and path not in ("/api/auth/login", "/api/auth/register")) \
