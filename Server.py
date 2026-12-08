@@ -305,6 +305,13 @@ AUDIO_DIR = os.path.join(LOG_DIR, "audio")
 DB_PATH = os.path.join(LOG_DIR, "logs.db")
 # 导出证据包目录（静态 HTML，内嵌音频，可离线打开）
 EXPORT_DIR = os.path.join(LOG_DIR, "exports")
+# 回收站：删除改为软删除——整行记录进 trash_record 表、录音文件移进 trash/audio，
+# 管理员可一键恢复。取证系统里"误删＝证据消失"是不可接受的。
+TRASH_DIR = os.path.join(LOG_DIR, "trash")
+TRASH_AUDIO_DIR = os.path.join(TRASH_DIR, "audio")
+# 审计日志：每次上报与每次删除都留一行 JSON（谁、什么时间、哪条、结果），
+# 出现"记录没上传/记录不见了"时先看这里，不必再猜。
+AUDIT_LOG = os.path.join(LOG_DIR, "audit.log")
 
 # 旧版分页 JSON 文件名：{起}_{止}.json（启动时导入数据库后归档）
 _PAGE_JSON_RE = re.compile(r"^\d{8}_\d{6}_\d{8}_\d{6}\.json$")
@@ -726,6 +733,10 @@ CREATE TABLE IF NOT EXISTS records(
 );
 CREATE INDEX IF NOT EXISTS idx_records_date ON records(date);
 CREATE INDEX IF NOT EXISTS idx_records_peak ON records(date, peak);
+-- 回收站：删除不再直接抹掉证据，整行 JSON 与录音文件先入库/入目录，管理员可恢复
+CREATE TABLE IF NOT EXISTS trash_record(
+    ts TEXT PRIMARY KEY, payload TEXT NOT NULL, del_at TEXT, del_by INTEGER
+);
 CREATE TABLE IF NOT EXISTS migrated_files(name TEXT PRIMARY KEY, at TEXT);
 -- 逆地理编码持久缓存：相同/相近经纬度只调一次高德，服务重启后仍生效
 CREATE TABLE IF NOT EXISTS regeo_cache(key TEXT PRIMARY KEY, address TEXT, at REAL);
@@ -1765,9 +1776,9 @@ def list_log_html_stems(uid=None):
 
 
 def delete_log_record(ts, uid=None):
-    """删除一条记录并联动删除其独立音频文件，返回删除条数。
-    uid 给定时只允许删该用户自己的记录（普通用户不能删别人的、也删不动）；
-    音频文件只有在记录真的被删掉后才删除。"""
+    """删除一条记录（软删除）：整行存入回收站、录音文件移进 logs/trash/audio，
+    返回删除条数。管理员可在后台一键恢复，误删不再等于证据消失。
+    uid 给定时只允许删该用户自己的记录（普通用户不能删别人的、也删不动）。"""
     init_db()
     row = None
     removed = 0
@@ -1775,25 +1786,127 @@ def delete_log_record(ts, uid=None):
         con = _db_conn()
         try:
             if uid is None:
-                row = con.execute("SELECT audio FROM records WHERE ts=?", (str(ts),)).fetchone()
+                row = con.execute("SELECT * FROM records WHERE ts=?", (str(ts),)).fetchone()
+            else:
+                row = con.execute("SELECT * FROM records WHERE ts=? AND uid=?",
+                                  (str(ts), int(uid))).fetchone()
+            if not row:
+                return 0
+            rec = _row_to_record(row)
+            rec["date"] = row["date"]
+            rec["hour"] = row["hour"]
+            try:
+                con.execute(
+                    "INSERT OR REPLACE INTO trash_record(ts,payload,del_at,del_by) VALUES(?,?,?,?)",
+                    (str(ts), json.dumps(rec, ensure_ascii=False, default=str),
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"), uid))
+            except Exception as e:
+                print(f"[回收站] 写入失败 ts={ts}: {e}")
+                return 0        # 回收站写不进去就不删：宁可删不掉，也不能让证据凭空消失
+            if uid is None:
                 removed = con.execute("DELETE FROM records WHERE ts=?", (str(ts),)).rowcount
             else:
-                row = con.execute("SELECT audio FROM records WHERE ts=? AND uid=?",
-                                  (str(ts), int(uid))).fetchone()
-                if row:
-                    removed = con.execute("DELETE FROM records WHERE ts=? AND uid=?",
-                                          (str(ts), int(uid))).rowcount
+                removed = con.execute("DELETE FROM records WHERE ts=? AND uid=?",
+                                      (str(ts), int(uid))).rowcount
             con.commit()
         finally:
             con.close()
-    if row and row["audio"]:
-        path = audio_path_from_url(row["audio"])
-        if path:
+    _trash_audio_move(row["audio"] if row else "")
+    return removed
+
+
+def _trash_audio_move(audio_url):
+    """录音文件移入回收站目录（保留原文件名，恢复时移回原位）"""
+    if not audio_url:
+        return ""
+    path = audio_path_from_url(audio_url)
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        os.makedirs(TRASH_AUDIO_DIR, exist_ok=True)
+        dst = os.path.join(TRASH_AUDIO_DIR, os.path.basename(path))
+        if os.path.exists(dst):
+            dst = dst[:-5] + "_" + str(int(time.time() * 1000) % 100000) + (os.path.splitext(dst)[1] or "")
+        os.replace(path, dst)
+        return os.path.basename(dst)
+    except OSError:
+        return ""
+
+
+def list_trash(limit=200):
+    """回收站列表（管理员）"""
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            rows = con.execute(
+                "SELECT ts,payload,del_at,del_by FROM trash_record ORDER BY del_at DESC LIMIT ?",
+                (int(limit),)).fetchall()
+        finally:
+            con.close()
+    out = []
+    for r in rows:
+        try:
+            p = json.loads(r["payload"])
+        except Exception:
+            p = {}
+        out.append({"ts": r["ts"], "t": p.get("t", ""), "date": p.get("date", ""),
+                    "tag": p.get("tag", ""), "dur": p.get("dur", ""), "peak": p.get("peak"),
+                    "audio": p.get("audio", ""), "delAt": r["del_at"], "delBy": r["del_by"]})
+    return out
+
+
+def restore_from_trash(ts):
+    """从回收站恢复一条记录（含录音文件），返回恢复条数"""
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            r = con.execute("SELECT payload FROM trash_record WHERE ts=?", (str(ts),)).fetchone()
+            if not r:
+                return 0
+            p = json.loads(r["payload"])
+            date = p.pop("date", None) or ""
+            p.pop("hour", None)
+            if not date:
+                m = re.match(r"(\d{4}-\d{2}-\d{2})", str(p.get("t") or ""))
+                date = m.group(1) if m else datetime.now().strftime("%Y-%m-%d")
+            con.execute(_INSERT_SQL, _record_values(date, p))
+            con.execute("DELETE FROM trash_record WHERE ts=?", (str(ts),))
+            con.commit()
+        finally:
+            con.close()
+    au = p.get("audio") or ""
+    if au:
+        name = os.path.basename(audio_path_from_url(au) or "")
+        src = os.path.join(TRASH_AUDIO_DIR, name) if name else ""
+        if src and os.path.exists(src):
             try:
-                os.remove(path)
+                os.makedirs(AUDIO_DIR, exist_ok=True)
+                os.replace(src, os.path.join(AUDIO_DIR, name))
             except OSError:
                 pass
-    return removed
+    return 1
+
+
+def audit(kind, **kw):
+    """审计：每次上报/删除/恢复都留一行 JSON。5MB 轮转一份历史。
+    出问题时先看 logs/audit.log——"到底入库了没有、谁删的"一目了然。"""
+    try:
+        kw["kind"] = kind
+        kw["at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = json.dumps(kw, ensure_ascii=False, default=str)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with _io_lock:
+            try:
+                if os.path.getsize(AUDIT_LOG) > 5 * 1024 * 1024:
+                    os.replace(AUDIT_LOG, AUDIT_LOG + ".1")
+            except OSError:
+                pass
+            with open(AUDIT_LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:
+        pass
 
 
 def latest_location_line(date=None, tag=""):
@@ -3461,8 +3574,9 @@ class MyHandler(SimpleHTTPRequestHandler):
             "locTitle": loc_title,
         }
         append_log_record(date, record)
-
-        # 日志页外壳：每个标签每天一个独立 HTML（记录仍共用数据库，页面按标签过滤）
+        audit("upload", ts=ts, date=date, t=timeText, tag=tag, dur=record["dur"],
+              peak=record["peak"], audio=audio_url, uid=record["uid"], ip=remote_ip,
+              bytes=len(raw_audio or audio_raw or ""))
         # 文件名必须与记录日期一致，否则跨零点上报的记录会写进「今天」的页面里
         daily_path = get_daily_log_filename(tag, date)
         self._ensure_log_shell(daily_path, date, False, loc_line, tag)
@@ -3542,6 +3656,45 @@ class MyHandler(SimpleHTTPRequestHandler):
         self.wfile.write(json.dumps({
             "ok": True, "removed": removed, "count": len(ts_list)
         }, ensure_ascii=False).encode("utf-8"))
+        # 审计：删了哪几条、谁删的、实际删掉几条（记录已进回收站，可恢复）
+        audit("delete", uid=(self.current_user() or {}).get("uid"),
+              ip=self.client_address[0], req=len(ts_list), removed=removed,
+              ts=ts_list[:MAX_BATCH_DELETE])
+
+    # ---------------- 回收站（管理员） ----------------
+    def _handle_trash_list(self):
+        user = self.current_user()
+        if not user or user.get("role") != "admin":
+            self._send_json({"ok": False, "err": "仅管理员可查看回收站"}, 403)
+            return
+        items = list_trash()
+        self._send_json({"ok": True, "count": len(items), "items": items})
+
+    def _handle_trash_restore(self):
+        user = self.current_user()
+        if not user or user.get("role") != "admin":
+            self._send_json({"ok": False, "err": "仅管理员可恢复记录"}, 403)
+            return
+        body = self._read_body_capped(256 * 1024, "请求体过大")
+        if body is None:
+            return
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            payload = {}
+        raw = payload.get("tsList") if isinstance(payload, dict) else None
+        if not isinstance(raw, list):
+            raw = [payload.get("ts")] if isinstance(payload, dict) and payload.get("ts") else []
+        n = 0
+        done = []
+        for x in raw[:MAX_BATCH_DELETE]:
+            t = safe_token(str(x), fallback="")
+            if not t:
+                continue
+            n += restore_from_trash(t)
+            done.append(t)
+        audit("restore", uid=user.get("uid"), ip=self.client_address[0], ts=done, restored=n)
+        self._send_json({"ok": True, "restored": n, "count": len(done)})
 
     def _send_json(self, obj, code=200):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -3695,6 +3848,9 @@ class MyHandler(SimpleHTTPRequestHandler):
         if path == "/api/admin/users":
             self._handle_admin_users()
             return
+        if path == "/api/trash/list":
+            self._handle_trash_list()
+            return
         if path == "/api/videos":
             self._handle_videos_list()
             return
@@ -3768,6 +3924,9 @@ class MyHandler(SimpleHTTPRequestHandler):
                 return
             if path == "/api/log/del":
                 self._handle_log_delete(parsed)
+                return
+            if path == "/api/trash/restore":
+                self._handle_trash_restore()
                 return
             if path == "/api/config":
                 # 全局设置（录音是否放大保存）对所有设备生效，只允许管理员改

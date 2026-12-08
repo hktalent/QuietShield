@@ -57,6 +57,20 @@
   </div>
 </div>
 
+<div class="admin-card">
+    <h2>回收站（已删除记录，可恢复）</h2>
+    <div class="admin-msg" id="tMsg">加载中…</div>
+    <div class="admin-scroll">
+      <table class="admin-tbl" id="trashTbl">
+        <thead>
+          <tr><th>时间</th><th>标签</th><th>时长</th><th>峰值dB</th><th>录音</th><th>删除时间</th><th>操作</th></tr>
+        </thead>
+        <tbody><tr><td colspan="7">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <button type="button" id="btnRestoreAll" class="danger">全部恢复</button>
+  </div>
+
 <script src="js/auth-ui.js?v=20261207b"></script>
 <script>
 (function () {
@@ -217,6 +231,49 @@
       load();
     }).catch(function (e) { msg("mMsg", e.message); });
   };
+
+  /* ---------- 回收站 ---------- */
+  var trash = [];
+  function loadTrash() {
+    fetch("/api/trash/list", { cache: "no-store" }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d.ok) { msg("tMsg", d.err || "读取回收站失败"); return; }
+        trash = d.items || [];
+        msg("tMsg", trash.length ? ("共 " + trash.length + " 条已删除记录，可恢复") : "回收站是空的");
+        var tb = $("trashTbl").querySelector("tbody");
+        if (!trash.length) { tb.innerHTML = '<tr><td colspan="7" class="dim">暂无</td></tr>'; return; }
+        tb.innerHTML = trash.map(function (x) {
+          return "<tr>" +
+            "<td>" + esc(x.t || "") + "</td>" +
+            "<td>" + esc(x.tag || "") + "</td>" +
+            "<td>" + esc(x.dur || "") + "</td>" +
+            "<td>" + (x.peak == null ? "—" : esc(x.peak)) + "</td>" +
+            '<td class="dim">' + (x.audio ? "有" : "无") + "</td>" +
+            '<td class="dim">' + esc(x.delAt || "") + "</td>" +
+            '<td class="ops"><button data-ts="' + esc(x.ts) + '">恢复</button></td>' +
+            "</tr>";
+        }).join("");
+      }).catch(function (e) { msg("tMsg", e.message); });
+  }
+  function restoreTs(list) {
+    if (!list.length) return;
+    post("/api/trash/restore", { tsList: list }).then(function (d) {
+      if (!d.ok) { alert(d.err || "恢复失败"); return; }
+      alert("已恢复 " + (d.restored || 0) + " 条");
+      loadTrash(); load();
+    });
+  }
+  $("trashTbl").addEventListener("click", function (ev) {
+    var b = ev.target.closest("button[data-ts]");
+    if (!b) return;
+    restoreTs([b.getAttribute("data-ts")]);
+  });
+  $("btnRestoreAll").addEventListener("click", function () {
+    if (!trash.length) return;
+    if (!confirm("恢复回收站里全部 " + trash.length + " 条记录？")) return;
+    restoreTs(trash.map(function (x) { return x.ts; }));
+  });
+  loadTrash();
 })();
 </script>
 </body>

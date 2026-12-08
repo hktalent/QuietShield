@@ -2228,7 +2228,7 @@ async function delLogSelected(){
   var tsArr = Object.keys(logSel);
   if(!tsArr.length){ toast("先勾选要删除的日志"); return; }
   var n = tsArr.length;
-  if(!confirm("确定删除选中的 "+n+" 条日志？\n后端对应记录与录音文件也会一起删除，不可恢复。")) return;
+  if(!confirm("确定删除选中的 "+n+" 条日志？\n删除后会进入后台「回收站」，管理员可以恢复；录音文件同步移出。")) return;
   var btn = $("btnDelSel");
   if(btn){ btn.disabled = true; btn.textContent = "删除中…"; }
   var okResp = false, respCount = 0;
@@ -2255,7 +2255,7 @@ async function delLogSelected(){
 
 async function delLog(ts){
   if(ts==null) return;
-  if(!confirm("确定删除这条日志？后端对应记录也会删除。")) return;
+  if(!confirm("确定删除这条日志？\n删除后会进入后台「回收站」，管理员可以恢复。")) return;
   try{ await fetch(apiUrl("/api/log/del"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({timeTs:String(ts)})}); }
   catch(e){ console.warn("删除后端日志失败", e); }
   logArr = logArr.filter(function(x){ return x.timeTs !== ts; });

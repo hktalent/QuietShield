@@ -211,3 +211,22 @@ QuietShield/
   归一化/裁剪/放大都会改写文件，靠文件大小判断"是不是同一份样本"并不可靠，会产生 `_2.webm` 孤儿
 
 **服务端磁盘上一直是裸 WebM**，数据库只存 `/audio/xxx.webm` 路径，从来没有 base64 落盘。
+## 删除即进回收站 + 全链路审计（2026-12-08）
+
+取证系统里"记录凭空消失"是最难查也最伤人的故障，所以删除与上报都留痕：
+
+- **软删除**：`POST /api/log/del` 不再直接抹掉数据。整行 JSON 写入 `trash_record` 表，
+  录音文件移进 `logs/trash/audio/`；记录从 `records` 移除，但可恢复
+- **回收站**：后台 `admin.html` 底部「回收站（已删除记录，可恢复）」列出 `t / 标签 / 时长 /
+  峰值 / 有无录音 / 删除时间`，支持单条恢复与「全部恢复」；恢复会把录音文件移回 `logs/audio/`
+- **接口**：`GET /api/trash/list`（管理员）、`POST /api/trash/restore {"tsList":[...]}`（管理员）
+- **审计日志** `logs/audit.log`（JSON Lines，5MB 轮转一份 `.1`），三类事件：
+
+  | kind | 字段 | 用途 |
+  |---|---|---|
+  | `upload` | ts / t / tag / dur / peak / audio / uid / ip / bytes | 证明这条到底入库没有、样本多大 |
+  | `delete` | uid / ip / req / removed / ts[] | 谁在什么时候删了哪几条 |
+  | `restore` | uid / ip / ts[] / restored | 恢复记录 |
+
+排查"上传了但页面没有"的正确顺序：先 `tail logs/audit.log` 看有没有 `upload` 行 →
+有则再看有没有对应的 `delete` 行（→ 去后台回收站恢复）；都没有才是链路问题。

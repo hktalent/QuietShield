@@ -297,6 +297,8 @@ table.log-tbl td.au, table.log-tbl th:nth-child(5){width:1%;white-space:nowrap;o
 .admin-form input,.admin-form select{background:#0E161D;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:7px 9px;font-size:12px;font-family:var(--mono)}
 .admin-form button{padding:8px 14px;font-size:12px;border-radius:6px;border:1px solid var(--cyan);color:var(--cyan);background:transparent}
 table.admin-tbl{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:11px;table-layout:auto}
+/* 回收站等长列表：手机横屏也能横向滚，不把页面撑破 */
+.admin-scroll{max-height:320px;overflow:auto;-webkit-overflow-scrolling:touch}
 table.admin-tbl th{text-align:left;font-size:10px;color:var(--muted);border-bottom:1px solid var(--line);padding:6px 6px;font-weight:600}
 table.admin-tbl td{padding:6px 6px;border-bottom:1px solid #17222B;white-space:nowrap}
 table.admin-tbl tr.me td{background:rgba(34,211,238,.06)}
