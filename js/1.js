@@ -357,9 +357,7 @@ function getTag(){
  * 录音直接上传服务器落盘到 logs/audio/，本地 logArr 只保留服务端返回的音频 URL（小字符串），
  * 回放时由 <audio> / player.js 直接 fetch 服务器音频文件，浏览器内存不再被 base64 占满。 */
 
-function validAudio(a){
-  return typeof a === "string" && a.length > 400 && a.indexOf("base64,") > 0;
-}
+/* 旧实现按 dataURL 长度判定样本是否有效；现在样本以 Blob 传递，判定写在 saveNoiseRecord 里。 */
 
 /* ---------- 漏记计数 ----------
  * 用来回答"到底探测到多少、存下来多少、丢在哪一环"。旧实现所有丢弃分支都是静默 return，
@@ -467,10 +465,36 @@ const LOG_API_URL = "/api/log";
 /* 底层单次上报（含可选重试），返回 {url, err, fatal}。
  * 服务端 records.ts 是主键且 INSERT OR REPLACE，同一条重发不会产生重复记录；
  * 同 ts 重传命中已落盘的样本文件时直接复用，不会生成 _2.webm 孤儿。 */
+/* 元数据 → URL 安全的 base64（只放小字段，音频走 body 裸字节） */
+function b64urlJson(obj){
+  try{
+    var s = JSON.stringify(obj);
+    var bytes = new TextEncoder().encode(s);
+    var bin = "";
+    for(var i=0;i<bytes.length;i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+  }catch(e){ return ""; }
+}
 async function pushLogRecord(record, opts){
   opts = opts || {};
   record.deviceId = record.deviceId || (deviceId || "unknown");
-  var body = JSON.stringify(record);
+  /* 有样本就二进制直传：body = webm 裸字节，元数据塞进 ?meta=，省掉 base64 的 +33% 体积。
+   * 没样本时仍走 JSON（本来就只有几百字节）。 */
+  var blob = record.audioBlob && record.audioBlob.size ? record.audioBlob : null;
+  var meta = {}, k;
+  for(k in record){ if(k !== "audioBlob") meta[k] = record[k]; }
+  var url = apiUrl(LOG_API_URL), init;
+  if(blob){
+    var q = b64urlJson(meta);
+    if(q){
+      url += "?meta=" + q;
+      init = { method:"POST", headers:{"Content-Type": blob.type || "audio/webm"}, body: blob };
+    }
+  }
+  if(!init){
+    delete meta.audioBlob;
+    init = { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(meta) };
+  }
   var delays = [2000, 6000, 15000];
   var maxAttempts = Math.max(1, opts.attempts || 3);
   var lastErr = "", fatal = false;
@@ -478,9 +502,9 @@ async function pushLogRecord(record, opts){
     try{
       var ctrl = window.AbortController ? new AbortController() : null;
       var tm = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, 60000) : null;
-      var resp = await fetch(apiUrl(LOG_API_URL),{
-        method:"POST", headers:{"Content-Type":"application/json"},
-        body: body, signal: ctrl ? ctrl.signal : undefined
+      var resp = await fetch(url,{
+        method: init.method, headers: init.headers, body: init.body,
+        signal: ctrl ? ctrl.signal : undefined
       });
       if(tm) clearTimeout(tm);
       if(!resp.ok){
@@ -522,9 +546,9 @@ async function pushLogToServer(record, opts){
  *   2) 后台按 5s→10s→20s→45s→90s→3min→5min 退避持续重试，服务器恢复即补传，
  *      不设次数上限；断网时静默等待，网络恢复立刻开跑；
  *   3) 成功回填播放地址；只有服务端 4xx 确定性拒绝才标「上传失败」并移出队列。
- * 上限：最多 300 条 / 约 200MB，超出淘汰最老的（控制台 + 页面提示）。 */
+ * 不设条数/体积上限：能缓存多少存多少，只受浏览器为该源分配的配额约束；
+ * 写盘失败（配额耗尽）时保留内存队列，并把该条标为「上传失败」提示用户。 */
 var OUTBOX_DB = "qs_outbox_v1", OUTBOX_STORE = "pending";
-var OUTBOX_MAX_ITEMS = 300, OUTBOX_MAX_BYTES = 200 * 1024 * 1024;
 var OUTBOX_BACKOFF = [5000, 10000, 20000, 45000, 90000, 180000, 300000];
 var outboxMem = {};          // ts -> {ts, payload, tries, nextAt, createdAt, bytes}
 var outboxDb = null, outboxOpenP = null, outboxTimer = null, outboxRunning = false;
@@ -594,23 +618,24 @@ function scheduleReupload(rec, payload){
   var ts = String(payload.timeTs);
   if(outboxMem[ts]) return;
   var it = { ts: ts, payload: payload, tries: 0, nextAt: Date.now() + 5000,
-             createdAt: Date.now(), bytes: (payload.audioData || "").length };
-  /* 超限淘汰最老的：宁可丢最旧的一条，也不让浏览器存储被撑爆 */
-  var keys = Object.keys(outboxMem);
-  var total = outboxBytesTotal() + it.bytes;
-  while(keys.length && (keys.length >= OUTBOX_MAX_ITEMS || total > OUTBOX_MAX_BYTES)){
-    keys.sort(function(a,b){ return (outboxMem[a].createdAt||0) - (outboxMem[b].createdAt||0); });
-    var old = keys.shift();
-    total -= (outboxMem[old].bytes || 0);
-    outboxDrop(old, true);
-    console.warn("待上传队列超限，丢弃最老的记录 ts=", old);
-  }
+             createdAt: Date.now(),
+             bytes: (payload.audioBlob && payload.audioBlob.size) || 0 };
   outboxMem[ts] = it;
-  outboxPut(it);
   if(rec){ rec._pending = true; rec._uploadErr = false; }
   saveLog(); if(rec) updateLogRowAudio(rec);
   updateOutboxBadge();
-  armOutbox(5000);
+  armOutbox(3000);
+  /* 不设上限，改为让浏览器配额说话：写不进去（配额满/无痕模式）才降级。
+   * 内存里那份仍会继续重试，只是刷新页面后会丢。 */
+  outboxPut(it).then(function(ok){
+    if(ok === null && outboxDb){
+      delete outboxMem[ts];
+      if(rec){ rec._pending = false; rec._uploadErr = true; saveLog(); updateLogRowAudio(rec); }
+      updateOutboxBadge();
+      console.warn("待上传队列写入失败（存储配额不足？），本条无法持久缓存 ts=", ts);
+      toast("⚠️浏览器存储已满，这条录音无法缓存，请尽快恢复服务端或清理站点数据");
+    }
+  });
 }
 function outboxDrop(ts, markFail){
   ts = String(ts);
@@ -899,16 +924,7 @@ function takeRingBlob(startTs, endTs){
   var mime = (audioClipRecorder && audioClipRecorder.mimeType) || "audio/webm";
   return new Blob(blobs, {type: mime});
 }
-function blobToDataUrl(blob){
-  return new Promise(function(resolve){
-    try{
-      var reader = new FileReader();
-      reader.onloadend = function(){ resolve(reader.result || null); };
-      reader.onerror = function(){ resolve(null); };
-      reader.readAsDataURL(blob);
-    }catch(e){ resolve(null); }
-  });
-}
+
 /* 结束一段并落库。关键改动：
  *   - 进入函数立刻 resetOverSession()（同步），此后 processOverThreshold 不会再重复调用本函数
  *     （旧实现把 reset 放在 await 之后，60 秒触发时同一段会被反复 close → 反复做 base64 → 卡死）；
@@ -952,9 +968,10 @@ async function closeAndSaveSession(){
      * 现在只在时长过短、峰值过低时丢弃；样本缺失照样入库，只是 audio 为空。 */
     if(parseFloat(durSec) < MIN_RECORD_SEC){ dropCount("short"); return; }
     if(!isFinite(peak) || peak < MIN_RECORD_PEAK){ dropCount("lowPeak"); return; }
-    var audioB64 = blob ? await blobToDataUrl(blob) : null;
-    var hasAudio = validAudio(audioB64);
-    if(!hasAudio){ audioB64 = ""; dropCount("noAudio"); }
+    /* 不再把样本转成 base64（+33% 体积、还要占一份内存）：有 Blob 就直接传裸字节，
+     * 缓存也存 Blob。判定标准与旧 validAudio 一致：太小视为没有可用样本。 */
+    var hasAudio = !!(blob && blob.size && blob.size > 400);
+    if(!hasAudio){ dropCount("noAudio"); }
     var fullTimeStr = formatFullTime(startTs);
     var _lat = gpsLat!==null ? gpsLat.toFixed(6):null;
     var _lon = gpsLon!==null ? gpsLon.toFixed(6):null;
@@ -973,7 +990,8 @@ async function closeAndSaveSession(){
     var upPayload = {
       timeText: fullTimeStr, timeTs: startTs, durationSec: durSec,
       peakDb: peak.toFixed(1), tag: getTag(),
-      audioData: audioB64,
+      audioBlob: hasAudio ? blob : null,     // 裸 Blob：二进制直传 + 结构化存进 IndexedDB
+      audioMime: (blob && blob.type) || "audio/webm",
       audioMissing: !hasAudio,   // 样本缺失标记：服务端照常入库，前端明确显示"无样本"
       clipStartMs: clipPreMs,   // 事件起点在片段内的时间（毫秒）→ 服务端裁到它前后各 1 秒
       clipEndMs: clipPostMs,

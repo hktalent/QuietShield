@@ -428,15 +428,20 @@ def _audio_ext(mime):
 
 
 def save_record_audio(name, data_url, mime, clip_start_ms=None, clip_end_ms=None):
-    """dataURL 录音 → logs/audio/<年月日时分秒>.<后缀> 独立文件，返回播放 URL（失败返回空串）。
-    日志库只存该 URL，页面按页加载时再按需取音频。
-    设置项 audioBoost5x 开启时，落盘后用放大 5 倍的版本直接覆盖原文件。"""
+    """dataURL 录音（旧客户端兼容路径）→ 解码后交给 save_record_audio_bytes """
     if not data_url or not data_url.startswith("data:"):
         return ""
     try:
         raw = base64.b64decode(data_url.split(",", 1)[1])
     except Exception:
         return ""
+    return save_record_audio_bytes(name, raw, mime, clip_start_ms, clip_end_ms)
+
+
+def save_record_audio_bytes(name, raw, mime, clip_start_ms=None, clip_end_ms=None):
+    """裸字节录音 → logs/audio/<年月日时分秒>.<后缀> 独立文件，返回播放 URL（失败返回空串）。
+    日志库只存该 URL，页面按页加载时再按需取音频。
+    设置项 audioBoost5x 开启时，落盘后用放大 5 倍的版本直接覆盖原文件。"""
     if not raw:
         return ""
     os.makedirs(AUDIO_DIR, exist_ok=True)
@@ -525,6 +530,8 @@ AUDIO_BOOST_LIMIT = 0.95        # 峰值限幅，避免放大后削波失真
 # 单条录音 dataURL 上限：正常 60~90 秒 opus 约 1~2MB，留足余量；
 # 超过基本只可能是客户端样本缓冲失控（历史事故中出现过单条 62MB 的 webm）。
 MAX_AUDIO_DATAURL = 16 * 1024 * 1024
+# 二进制直传（Content-Type: audio/webm，body 就是裸字节）的上限；与 dataURL 上限保持一致
+MAX_AUDIO_BYTES = 16 * 1024 * 1024
 FFMPEG_BIN = shutil.which("ffmpeg") or next(
     (p for p in ("/Users/51pwn/anaconda3/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg",
                  "/usr/local/bin/ffmpeg") if os.path.isfile(p)), "")
@@ -1269,6 +1276,19 @@ def record_owner_by_ts(ts):
     if not row:
         return None, False
     return (int(row["uid"]) if row["uid"] is not None else None), True
+
+
+def record_audio_by_ts(ts):
+    """查某条 ts 已保存的音频 URL（没有则返回空串）。
+    重传幂等用：归一化/裁剪/放大都会改写文件，靠文件大小判断"是不是同一份样本"并不可靠。"""
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            row = con.execute("SELECT audio FROM records WHERE ts=?", (str(ts),)).fetchone()
+        finally:
+            con.close()
+    return (row["audio"] or "") if row else ""
 
 
 def append_log_record(date, record):
@@ -3294,17 +3314,53 @@ class MyHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps({"ok": True, "sessions": sessions}).encode("utf-8"))
 
-    def _handle_noise_log(self):
-        # 正常一条记录：录音 dataURL ≤16MB，加 JSON 包装远小于 32MB；
-        # 旧实现按 Content-Length 无上限 read，一个伪造的超大包就能吃满内存。
-        body = self._read_body_capped(MAX_POST_BODY, "记录过大（疑似辅助缓冲失控）")
-        if body is None:
-            return
+    @staticmethod
+    def _b64url_json(s):
+        """URL 安全的 base64 JSON → dict（失败返回 None）"""
         try:
-            payload = json.loads(body.decode("utf-8") or "{}")
+            pad = "=" * (-len(s) % 4)
+            obj = json.loads(base64.urlsafe_b64decode(s + pad).decode("utf-8"))
+            return obj if isinstance(obj, dict) else None
         except Exception:
-            self._send_json({"ok": False, "err": "JSON 解析失败"}, 400)
-            return
+            return None
+
+    def _handle_noise_log(self, parsed=None):
+        # 两种上报方式：
+        #   A) JSON（旧客户端 / 无样本记录）：{"audioData": "data:audio/webm;base64,..."}，+33% 体积
+        #   B) 二进制直传（新客户端）：POST /api/log?meta=<b64url(JSON)>，body 就是 webm 裸字节，
+        #      不再 base64 编码，传输和浏览器缓存都省掉 1/3。
+        raw_audio = b""
+        mime_in = ""
+        meta_q = None
+        try:
+            if parsed is not None:
+                meta_q = (parse_qs(parsed.query).get("meta") or [None])[0]
+        except Exception:
+            meta_q = None
+
+        if meta_q:
+            payload = self._b64url_json(meta_q)
+            if not isinstance(payload, dict):
+                self._send_json({"ok": False, "err": "meta 解析失败"}, 400)
+                return
+            raw_audio = self._read_body_capped(MAX_AUDIO_BYTES, "音频过大（>16MB）")
+            if raw_audio is None:
+                return
+            payload["audioData"] = ""      # 二进制直传：不再走 dataURL
+            mime_in = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not mime_in.startswith("audio/"):
+                mime_in = "audio/webm"
+        else:
+            # 正常一条记录：录音 dataURL ≤16MB，加 JSON 包装远小于 32MB；
+            # 旧实现按 Content-Length 无上限 read，一个伪造的超大包就能吃满内存。
+            body = self._read_body_capped(MAX_POST_BODY, "记录过大（疑似辅助缓冲失控）")
+            if body is None:
+                return
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                self._send_json({"ok": False, "err": "JSON 解析失败"}, 400)
+                return
         if not isinstance(payload, dict):
             self._send_json({"ok": False, "err": "payload 必须是对象"}, 400)
             return
@@ -3327,7 +3383,7 @@ class MyHandler(SimpleHTTPRequestHandler):
         tag = safe_token(payload.get("tag", ""), fallback="--")
 
         audio_raw = payload.get("audioData") or ""
-        mime = extract_mime_from_dataurl(audio_raw) or "audio/webm"
+        mime = (mime_in if raw_audio else extract_mime_from_dataurl(audio_raw)) or "audio/webm"
 
         timeText = str(payload.get("timeText", "") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         stamp = _stamp_from_time_text(timeText)
@@ -3345,7 +3401,16 @@ class MyHandler(SimpleHTTPRequestHandler):
         m_date = re.match(r"(\d{4}-\d{2}-\d{2})", timeText)
         date = m_date.group(1) if m_date else datetime.now().strftime("%Y-%m-%d")
         # 录音解码落盘为独立文件：logs/audio/年月日时分秒.<后缀>，数据库只存 URL
-        if len(audio_raw) > MAX_AUDIO_DATAURL:
+        prev_audio = record_audio_by_ts(ts) if ts else ""
+        prev_path = audio_path_from_url(prev_audio) if prev_audio else None
+        if prev_path:
+            # 同一条记录重传（客户端重试/断网补传）：已有样本且文件还在，直接复用，
+            # 不再重新落盘，也就不会留下 _2.webm 这类孤儿文件
+            audio_url = prev_audio
+        elif raw_audio:
+            audio_url = save_record_audio_bytes(stamp, raw_audio, mime,
+                                                payload.get("clipStartMs"), payload.get("clipEndMs"))
+        elif len(audio_raw) > MAX_AUDIO_DATAURL:
             print(f"[音频] dataURL 超限 {len(audio_raw)/1048576:.1f}MB，拒绝落盘（疑似客户端样本缓冲失控）")
             audio_url = ""
         else:
@@ -3404,7 +3469,7 @@ class MyHandler(SimpleHTTPRequestHandler):
         out = {"ok": True, "audio": audio_url, "logfile": os.path.basename(daily_path)}
         # 有样本却没落盘（解码失败 / 超过 16MB / 写盘失败）时明确告诉前端，
         # 否则前端只看到 audio="" 就把整条标成"上传失败"，排查时分不清是网络还是样本。
-        if audio_raw and not audio_url:
+        if (raw_audio or audio_raw) and not audio_url:
             out["audioErr"] = "样本未能保存（解码失败或超过大小上限）"
         self._send_json(out)
 
@@ -3695,7 +3760,7 @@ class MyHandler(SimpleHTTPRequestHandler):
                 self._handle_video_finalize(parsed)
                 return
             if path == "/api/log":
-                self._handle_noise_log()
+                self._handle_noise_log(parsed)
                 return
             if path == "/api/log/del":
                 self._handle_log_delete(parsed)
