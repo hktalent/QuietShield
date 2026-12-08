@@ -16,8 +16,10 @@
 
   var DAY = 86400;
   var PAD = { l: 34, r: 10, t: 12, b: 18 };
-  var pts = [];       // [{sec, db, t, tag, dur}]
-  var hover = -1;
+  var pts = [];       // [{sec, db, t, tag, dur, durSec, ts}]
+  var hover = -1;     // 鼠标/手指在图上的命中项
+  var focusIdx = -1;  // 表格行悬停联动高亮的项
+  var pendingFocus = null;
   var dbMin = 30, dbMax = 90;
 
   function pad2(n) { return n < 10 ? "0" + n : "" + n; }
@@ -45,6 +47,17 @@
   function fmtDur(d) {
     var n = parseFloat(d);
     return isFinite(n) ? (n.toFixed(1).replace(/\.0$/, "") + " 秒") : "";
+  }
+
+  /* 柱宽 = 时长（视觉编码，按平方根压缩）
+   * 横轴是真实的一天：1000px 宽 ÷ 86400 秒 ≈ 0.012px/秒，3 秒事件只有 0.035px，
+   * 60 秒也只有 0.7px —— 按线性画会被"最短 3px"的下限完全吃掉，所有柱子一样宽，
+   * 横轴等于没表达时长。这里改用 √时长 映射到 3~26px：
+   *   1 秒 ≈ 4.6px、3 秒 ≈ 6.5px、10 秒 ≈ 10.2px、30 秒 ≈ 16.2px、60 秒 ≈ 22.1px。
+   * 保留单调性（越久越宽），又能让短事件保持可点中；精确秒数看悬停气泡或"持续秒"列。 */
+  function barW(durSec) {
+    var s = durSec > 0 ? durSec : 0;
+    return Math.max(3, Math.min(26, 2 + 2.6 * Math.sqrt(s)));
   }
 
   function draw() {
@@ -132,12 +145,11 @@
     }
 
     var baseY = yOf(dbMin, h);
-    var pxPerSec = (w - PAD.l - PAD.r) / DAY;
 
-    // 事件包络：每条的宽度尽量按「持续秒」给，最短 3px（否则要点得中）
+    // 事件包络：高度=峰值，宽度=时长（√ 压缩，见 barW）
     pts.forEach(function (p, i) {
       var x = xOf(p.sec, w);
-      var bw = Math.max(3, Math.min(26, (p.durSec || 0) * pxPerSec));
+      var bw = barW(p.durSec);
       var y = yOf(p.db, h);
       var mine = cfg.tag && p.tag === cfg.tag;
       ctx.fillStyle = mine ? "rgba(52,211,153,.75)" : "rgba(34,211,238,.55)";
@@ -157,6 +169,34 @@
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
     ctx.stroke();
+
+    // 表格行悬停联动：把对应事件单独拎出来（竖线 + 描边 + 圆环），一眼看到它在当天哪一刻
+    if (focusIdx >= 0 && pts[focusIdx]) {
+      var fp = pts[focusIdx];
+      var fx = xOf(fp.sec, w);
+      var fy = yOf(fp.db, h);
+      var fbw = barW(fp.durSec);
+      ctx.save();
+      ctx.fillStyle = "rgba(125,243,195,.10)";
+      ctx.fillRect(fx - fbw / 2 - 6, PAD.t, fbw + 12, h - PAD.t - PAD.b);
+      ctx.strokeStyle = "rgba(125,243,195,.55)";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(fx, PAD.t);
+      ctx.lineTo(fx, h - PAD.b);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = "rgba(125,243,195,.85)";
+      ctx.fillRect(fx - fbw / 2, fy, fbw, Math.max(1, baseY - fy));
+      ctx.strokeStyle = "#B8FFE3";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(fx - fbw / 2 - 0.5, fy - 0.5, fbw + 1, Math.max(1, baseY - fy) + 1);
+      ctx.beginPath();
+      ctx.strokeStyle = "#B8FFE3";
+      ctx.lineWidth = 1.5;
+      ctx.arc(fx, fy, 6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
 
     // 命中十字线
     if (hover >= 0 && pts[hover]) {
@@ -278,7 +318,7 @@
         var db = parseFloat(r.peak);
         if (sec == null || !isFinite(db)) return;
         pts.push({ sec: sec, db: db, t: r.t || "", tag: r.tag || "",
-          dur: r.dur || "", durSec: parseFloat(r.dur) || 0 });
+          dur: r.dur || "", durSec: parseFloat(r.dur) || 0, ts: r.ts == null ? "" : String(r.ts) });
         if (db > maxDb) maxDb = db;
       });
       pts.sort(function (a, b) { return a.sec - b.sec; });
@@ -286,6 +326,7 @@
       dbMin = 30;
       summarize();
       draw();
+      if (pendingFocus != null) { var t0 = pendingFocus; pendingFocus = null; api.focus(t0); }
     }).catch(function (e) {
       sub.textContent = "波形数据加载失败：" + e.message;
     });
@@ -293,5 +334,34 @@
 
   bind();
   load();
-  window.DayWave = { reload: load };
+
+  /* 对外接口：日志表格行悬停时调用 focus(ts)，离开时 blur()。
+   * 按 timeTs 定位当天的那个事件点；数据还没加载完就先记下来，加载完成后补上。 */
+  function idxOfTs(ts) {
+    var k = String(ts == null ? "" : ts);
+    if (!k) return -1;
+    for (var i = 0; i < pts.length; i++) if (pts[i].ts === k) return i;
+    return -1;
+  }
+  var api = {
+    reload: load,
+    focus: function (ts) {
+      if (!pts.length) { pendingFocus = ts; return; }
+      var i = idxOfTs(ts);
+      if (i < 0) { pendingFocus = ts; return; }
+      if (i === focusIdx) return;
+      focusIdx = i;
+      draw();
+      showTip(i);
+    },
+    blur: function () {
+      pendingFocus = null;
+      if (focusIdx < 0) return;
+      focusIdx = -1;
+      if (hover < 0 && tip) tip.hidden = true;
+      draw();
+    },
+    widthOf: function (sec) { return barW(sec); }
+  };
+  window.DayWave = api;
 })();

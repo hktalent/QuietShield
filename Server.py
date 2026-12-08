@@ -291,7 +291,7 @@ LOC_PENDING = "—"
 # 分页外壳标记：写在文件开头 300 字节内，用于区分「外壳」与旧版整文件日志
 SHELL_MARK = 'name="qs-shell"'
 # 静态资源版本号：写进日志页 URL，强制浏览器取最新 CSS/JS（避免旧脚本不带标签过滤参数）
-ASSET_VER = "20261207b"
+ASSET_VER = "20261208e"
 
 
 PAGE_SIZE = 20           # 每页最多显示条数
@@ -355,7 +355,7 @@ LOG_SHELL = """<!DOCTYPE html>
     <span class="lg lg-line">夜间 45 dB</span>
     <span class="lg lg-day">白天 55 dB</span>
     <span class="lg lg-tag">本页标签</span>
-    <span class="lg lg-hint">鼠标/手指停在图上查看具体时刻与分贝</span>
+    <span class="lg lg-hint">柱宽 = 时长（√ 压缩，1 秒≈5px / 60 秒≈22px）· 鼠标停在图上或日志行上都能看到具体时刻与分贝</span>
   </div>
 </section>
 

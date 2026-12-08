@@ -214,6 +214,10 @@ table.log-tbl th:nth-child(3), table.log-tbl th:nth-child(4){white-space:nowrap}
  * 三个播放按钮溢出到视口外被裁掉 —— 而按需求这一列必须永远完整可见。 */
 body>table td.au, body>table th:nth-child(5),
 table.log-tbl td.au, table.log-tbl th:nth-child(5){width:1%;white-space:nowrap;overflow:visible}
+/* 行与波形联动：悬停/选中的行给一条右侧绿边 + 淡底，和波形里的高亮点同色 */
+table.log-tbl tbody tr.log-row{cursor:default}
+table.log-tbl tbody tr.log-row.row-hi>td{background:rgba(125,243,195,.10)}
+table.log-tbl tbody tr.log-row.row-hi>td:first-child{box-shadow:inset 3px 0 0 #7DF3C3}
 /* 手机（竖屏 + 横屏都算窄屏）：字号和内边距各收一档，把宽度让给时间与录音 */
 @media(max-width:760px){
   body>table, table.log-tbl{font-size:10px}

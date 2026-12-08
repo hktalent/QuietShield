@@ -56,6 +56,8 @@
     }
     S.rows.forEach(function (r) {
       var tr = document.createElement("tr");
+      tr.className = "log-row";
+      tr.dataset.ts = r.ts == null ? "" : String(r.ts);   // 与波形图联动用
       var td1 = document.createElement("td");
       td1.textContent = r.t || "";
       if (r.locTitle) td1.title = "📍 " + r.locTitle;
@@ -194,9 +196,47 @@
     };
   }
 
+  function bindRowWaveSync() {
+    var body = $("logBody");
+    if (!body || body.__waveSync) return;
+    body.__waveSync = true;
+    var cur = null;
+    function setHi(tr) {
+      if (cur === tr) return;
+      if (cur) cur.classList.remove("row-hi");
+      cur = tr;
+      if (tr) tr.classList.add("row-hi");
+      var w = window.DayWave;
+      if (!w) return;
+      if (tr && tr.dataset.ts) w.focus(tr.dataset.ts); else w.blur();
+    }
+    /* 用事件委托：行是每次翻页重建的，逐个绑监听会漏，也会累积 */
+    body.addEventListener("mouseover", function (ev) {
+      var tr = ev.target.closest ? ev.target.closest("tr.log-row") : null;
+      if (tr) setHi(tr);
+    });
+    body.addEventListener("mouseout", function (ev) {
+      var tr = ev.target.closest ? ev.target.closest("tr.log-row") : null;
+      if (!tr) return;
+      // 指针在同一条行内的单元格之间移动也会触发 mouseout，用 relatedTarget 排除
+      var to = ev.relatedTarget;
+      if (to && tr.contains(to)) return;
+      setHi(null);
+    });
+    /* 手机没有 hover：点一下行也能联动（再点一次取消） */
+    body.addEventListener("click", function (ev) {
+      if (ev.target.closest("button")) return;   // 点播放按钮不抢事件
+      var tr = ev.target.closest ? ev.target.closest("tr.log-row") : null;
+      if (!tr) return;
+      setHi(cur === tr ? null : tr);
+    });
+    window.addEventListener("scroll", function () { setHi(null); }, { passive: true });
+  }
+
   function init() {
     bindSort();
     bindExport();
+    bindRowWaveSync();
     loadPage(0);
   }
 
