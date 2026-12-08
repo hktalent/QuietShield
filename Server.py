@@ -3327,16 +3327,20 @@ class MyHandler(SimpleHTTPRequestHandler):
     def _handle_noise_log(self, parsed=None):
         # 两种上报方式：
         #   A) JSON（旧客户端 / 无样本记录）：{"audioData": "data:audio/webm;base64,..."}，+33% 体积
-        #   B) 二进制直传（新客户端）：POST /api/log?meta=<b64url(JSON)>，body 就是 webm 裸字节，
-        #      不再 base64 编码，传输和浏览器缓存都省掉 1/3。
+        #   B) 二进制直传（新客户端）：POST /api/log，X-QS-Meta: <b64url(JSON)>，
+        #      body 就是 webm 裸字节，不再 base64 编码，传输和浏览器缓存都省掉 1/3。
+        #      元数据放头里而不是 URL：地址/经纬度不该出现在访问日志和代理日志里。
         raw_audio = b""
         mime_in = ""
-        meta_q = None
-        try:
-            if parsed is not None:
-                meta_q = (parse_qs(parsed.query).get("meta") or [None])[0]
-        except Exception:
-            meta_q = None
+        # 元数据优先用请求头 X-QS-Meta（不进 URL，避免地址/坐标被访问日志落盘）；
+        # 仍兼容 ?meta= 查询参数（老版本客户端）
+        meta_q = (self.headers.get("X-QS-Meta") or "").strip() or None
+        if not meta_q:
+            try:
+                if parsed is not None:
+                    meta_q = (parse_qs(parsed.query).get("meta") or [None])[0]
+            except Exception:
+                meta_q = None
 
         if meta_q:
             payload = self._b64url_json(meta_q)

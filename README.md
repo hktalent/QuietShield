@@ -199,8 +199,9 @@ QuietShield/
 
 ## 传输格式（2026-12-08）
 
-录音**不再用 base64 上报**。有样本的记录走 `POST /api/log?meta=<urlsafe-b64(JSON)>`，
-body 直接是 WebM 裸字节（`Content-Type: audio/webm`），元数据只有几百字节塞在 URL 里：
+录音**不再用 base64 上报**。有样本的记录走 `POST /api/log`，body 直接是 WebM 裸字节
+（`Content-Type: audio/webm`），几百字节的元数据放在请求头 `X-QS-Meta: <urlsafe-b64(JSON)>`
+（不放 URL：地址和经纬度不该出现在访问日志、代理日志里；`?meta=` 仍兼容老客户端）：
 
 - 传输体积省掉 base64 的 +33%（34.9KB 的样本：46.6KB → 34.9KB）
 - 浏览器待上传队列里存的是 Blob，不是 base64 字符串，同样省 1/3 空间，且不用再做编解码

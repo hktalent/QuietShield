@@ -478,7 +478,7 @@ function b64urlJson(obj){
 async function pushLogRecord(record, opts){
   opts = opts || {};
   record.deviceId = record.deviceId || (deviceId || "unknown");
-  /* 有样本就二进制直传：body = webm 裸字节，元数据塞进 ?meta=，省掉 base64 的 +33% 体积。
+  /* 有样本就二进制直传：body = webm 裸字节，元数据塞进 X-QS-Meta 头，省掉 base64 的 +33% 体积。
    * 没样本时仍走 JSON（本来就只有几百字节）。 */
   var blob = record.audioBlob && record.audioBlob.size ? record.audioBlob : null;
   var meta = {}, k;
@@ -487,8 +487,10 @@ async function pushLogRecord(record, opts){
   if(blob){
     var q = b64urlJson(meta);
     if(q){
-      url += "?meta=" + q;
-      init = { method:"POST", headers:{"Content-Type": blob.type || "audio/webm"}, body: blob };
+      /* 元数据走请求头：URL 会进服务端访问日志/代理日志，地址与经纬度不该留在那儿 */
+      init = { method:"POST",
+               headers:{"Content-Type": blob.type || "audio/webm", "X-QS-Meta": q},
+               body: blob };
     }
   }
   if(!init){
