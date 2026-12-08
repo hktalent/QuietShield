@@ -464,16 +464,17 @@ function probeLan(d){
 
 // 后台噪声日志推送（含设备ID，无磁/振）；成功时返回服务端落盘后的音频 URL（如 /audio/xxx.webm），失败返回空串
 const LOG_API_URL = "/api/log";
-async function pushLogToServer(record){
-  /* 服务端自愈/重启时会有一小段（3~15 秒）完全不可用，旧实现只重试 2 次、间隔 2 秒，
-   * 正好落在这个窗口里的记录就被判"上传失败"永久留在本地。改成 3 次退避（2s/6s/15s），
-   * 仍失败则由调用方放进重试队列。
-   * 服务端 records.ts 是主键且 INSERT OR REPLACE，同一条重发不会产生重复记录。 */
+/* 底层单次上报（含可选重试），返回 {url, err, fatal}。
+ * 服务端 records.ts 是主键且 INSERT OR REPLACE，同一条重发不会产生重复记录；
+ * 同 ts 重传命中已落盘的样本文件时直接复用，不会生成 _2.webm 孤儿。 */
+async function pushLogRecord(record, opts){
+  opts = opts || {};
   record.deviceId = record.deviceId || (deviceId || "unknown");
   var body = JSON.stringify(record);
   var delays = [2000, 6000, 15000];
-  var lastErr = "";
-  for(var attempt = 0; attempt < 3; attempt++){
+  var maxAttempts = Math.max(1, opts.attempts || 3);
+  var lastErr = "", fatal = false;
+  for(var attempt = 0; attempt < maxAttempts; attempt++){
     try{
       var ctrl = window.AbortController ? new AbortController() : null;
       var tm = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, 60000) : null;
@@ -484,65 +485,246 @@ async function pushLogToServer(record){
       if(tm) clearTimeout(tm);
       if(!resp.ok){
         var e2 = new Error("HTTP status: "+resp.status);
-        /* 4xx（除 408/429）是确定性错误：重发也不会变好，直接放弃，别在队列里空转 */
+        /* 4xx（除 408/429）是确定性错误：重发也不会变好，标永久失败，别在队列里空转 */
         if(resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) e2.permanent = true;
         throw e2;
       }
       var data = await resp.json().catch(function(){ return {}; });
       if(data && data.ok){
-        if(data.audioErr) console.warn("服务端未保存样本（记录已入库）:", data.audioErr);
-        return data.audio || "";
+        /* 记录已入库但没有样本（解码失败/超限）：重发还是同样结果，标 fatal 别在队列里无限重试 */
+        if(data.audioErr){ console.warn("服务端未保存样本（记录已入库）:", data.audioErr); return { url: "", err: data.audioErr, fatal: true }; }
+        return { url: data.audio || "", err: "", fatal: false };
       }
       throw new Error("服务端拒绝: " + ((data && data.err) || "unknown"));
     }catch(err){
       lastErr = (err && err.message) || String(err);
-      console.warn("推送日志失败（第"+(attempt+1)+"次）", err);
-      if(err && err.permanent) break;
-      if(attempt < 2) await new Promise(function(r){ setTimeout(r, delays[attempt]); });
+      if(err && err.permanent){
+        fatal = true;
+        console.warn("推送日志被服务端拒绝，不再重试:", lastErr);
+        break;
+      }
+      console.warn("推送日志失败（第"+(attempt+1)+"/"+maxAttempts+"次）", lastErr);
+      if(attempt < maxAttempts - 1) await new Promise(function(r){ setTimeout(r, delays[Math.min(attempt, delays.length-1)]); });
     }
   }
   window.qsLastUploadErr = lastErr;
-  return "";
+  return { url: "", err: lastErr, fatal: fatal };
+}
+async function pushLogToServer(record, opts){
+  var r = await pushLogRecord(record, opts);
+  return r.url;
 }
 
-/* ---- 上传失败重试队列（内存态）----
- * 服务端重启、公网 502、断网都会让一次上传失败；只要还有样本，就不能把记录永久标成"上传失败"。
- * 进队列后每 30 秒重试一次，最多 20 次（≈10 分钟），成功即回填播放地址。
- * 队列只放内存：页面刷新就丢（样本本身也不会跨刷新保留，保持一致）。 */
-var pendingPushes = [];
-var pendingTimer = null;
-const PUSH_RETRY_MAX = 20;
+/* ---- 待上传队列：IndexedDB 持久化，「先缓存、后台续传」----
+ * 服务端重启、公网 502、断网、笔记本合盖休眠都会让一次上报失败。旧实现只在内存里排队，
+ * 一刷新页面（或 PWA 被系统回收）样本就彻底丢了。现在：
+ *   1) 上报失败 → 整条记录（含音频 base64）写进 IndexedDB，刷新/关页/断网都不丢；
+ *   2) 后台按 5s→10s→20s→45s→90s→3min→5min 退避持续重试，服务器恢复即补传，
+ *      不设次数上限；断网时静默等待，网络恢复立刻开跑；
+ *   3) 成功回填播放地址；只有服务端 4xx 确定性拒绝才标「上传失败」并移出队列。
+ * 上限：最多 300 条 / 约 200MB，超出淘汰最老的（控制台 + 页面提示）。 */
+var OUTBOX_DB = "qs_outbox_v1", OUTBOX_STORE = "pending";
+var OUTBOX_MAX_ITEMS = 300, OUTBOX_MAX_BYTES = 200 * 1024 * 1024;
+var OUTBOX_BACKOFF = [5000, 10000, 20000, 45000, 90000, 180000, 300000];
+var outboxMem = {};          // ts -> {ts, payload, tries, nextAt, createdAt, bytes}
+var outboxDb = null, outboxOpenP = null, outboxTimer = null, outboxRunning = false;
 
+function outboxOpen(){
+  if(outboxOpenP) return outboxOpenP;
+  outboxOpenP = new Promise(function(resolve){
+    if(!window.indexedDB) return resolve(null);
+    var req;
+    try{ req = indexedDB.open(OUTBOX_DB, 1); }catch(e){ return resolve(null); }
+    req.onupgradeneeded = function(){
+      var db = req.result;
+      if(!db.objectStoreNames.contains(OUTBOX_STORE)) db.createObjectStore(OUTBOX_STORE, { keyPath: "ts" });
+    };
+    req.onsuccess = function(){ outboxDb = req.result; resolve(outboxDb); };
+    req.onerror = function(){ console.warn("IndexedDB 打不开，退回内存队列（刷新即丢）", req.error); resolve(null); };
+  });
+  return outboxOpenP;
+}
+function outboxTx(mode, fn){
+  return outboxOpen().then(function(db){
+    if(!db) return null;
+    return new Promise(function(resolve){
+      var tx, st, r;
+      try{ tx = db.transaction(OUTBOX_STORE, mode); st = tx.objectStore(OUTBOX_STORE); }catch(e){ return resolve(null); }
+      try{ r = fn(st); }catch(e){ return resolve(null); }
+      tx.oncomplete = function(){ resolve(r); };
+      tx.onerror = function(){ resolve(null); };
+      tx.onabort = function(){ resolve(null); };
+    });
+  });
+}
+function outboxPut(it){ return outboxTx("readwrite", function(st){ return st.put(it); }); }
+function outboxDel(ts){ return outboxTx("readwrite", function(st){ return st.delete(String(ts)); }); }
+function outboxAll(){
+  return outboxTx("readonly", function(st){ return st.getAll(); }).then(function(r){
+    return (r && r.result) ? r.result : [];
+  });
+}
+function outboxCount(){ var n = 0; for(var k in outboxMem) n++; return n; }
+function outboxBytesTotal(){ var n = 0; for(var k in outboxMem) n += (outboxMem[k].bytes || 0); return n; }
+function outboxDelay(tries){ return OUTBOX_BACKOFF[Math.min(Math.max(0, tries|0), OUTBOX_BACKOFF.length - 1)]; }
+
+function findRecByTs(ts){
+  ts = String(ts);
+  for(var i=0;i<logArr.length;i++){ if(logArr[i] && String(logArr[i].timeTs) === ts) return logArr[i]; }
+  return null;
+}
+function recFromPayload(p, url){
+  return {
+    timeText: p.timeText, timeTs: p.timeTs, durationSec: p.durationSec, peakDb: p.peakDb, tag: p.tag,
+    lat: p.lat, lon: p.lon, address: p.address || "", audio: url || "",
+    _noAudio: false, _pending: !url, _uploadErr: false
+  };
+}
+function updateOutboxBadge(){
+  var el = $("outboxBadge");
+  if(!el) return;
+  var n = outboxCount();
+  if(!n){ el.style.display = "none"; el.textContent = ""; return; }
+  el.style.display = "";
+  el.textContent = "待上传 " + n + " 条（已缓存，恢复后自动补传）";
+}
+/* 进队列 = 「已缓存，稍后自动上传」，不是「上传失败」——不打断用户当下使用 */
 function scheduleReupload(rec, payload){
-  if(!rec || !payload) return;
-  for(var i=0;i<pendingPushes.length;i++){ if(pendingPushes[i].rec === rec) return; }
-  if(pendingPushes.length >= 20) pendingPushes.shift();
-  pendingPushes.push({ rec: rec, payload: payload, n: 0 });
-  if(!pendingTimer) pendingTimer = setInterval(flushReuploads, 30000);
+  if(!payload || payload.timeTs == null) return;
+  var ts = String(payload.timeTs);
+  if(outboxMem[ts]) return;
+  var it = { ts: ts, payload: payload, tries: 0, nextAt: Date.now() + 5000,
+             createdAt: Date.now(), bytes: (payload.audioData || "").length };
+  /* 超限淘汰最老的：宁可丢最旧的一条，也不让浏览器存储被撑爆 */
+  var keys = Object.keys(outboxMem);
+  var total = outboxBytesTotal() + it.bytes;
+  while(keys.length && (keys.length >= OUTBOX_MAX_ITEMS || total > OUTBOX_MAX_BYTES)){
+    keys.sort(function(a,b){ return (outboxMem[a].createdAt||0) - (outboxMem[b].createdAt||0); });
+    var old = keys.shift();
+    total -= (outboxMem[old].bytes || 0);
+    outboxDrop(old, true);
+    console.warn("待上传队列超限，丢弃最老的记录 ts=", old);
+  }
+  outboxMem[ts] = it;
+  outboxPut(it);
+  if(rec){ rec._pending = true; rec._uploadErr = false; }
+  saveLog(); if(rec) updateLogRowAudio(rec);
+  updateOutboxBadge();
+  armOutbox(5000);
+}
+function outboxDrop(ts, markFail){
+  ts = String(ts);
+  delete outboxMem[ts];
+  outboxDel(ts);
+  var rec = findRecByTs(ts);
+  if(rec){
+    rec._pending = false;
+    if(markFail) rec._uploadErr = true;
+    saveLog(); updateLogRowAudio(rec);
+  }
+  updateOutboxBadge();
+}
+function armOutbox(ms){
+  if(outboxTimer) clearTimeout(outboxTimer);
+  outboxTimer = setTimeout(function(){ outboxTimer = null; flushOutbox(); }, Math.max(800, ms|0));
+}
+/* 补传一轮：逐条单次尝试（不在队列里套 23 秒的同步重试），失败的排下一次 */
+async function flushOutbox(force){
+  if(outboxRunning) return;
+  var keys = Object.keys(outboxMem);
+  if(!keys.length){ updateOutboxBadge(); return; }
+  if(navigator && navigator.onLine === false){ armOutbox(15000); return; }
+  outboxRunning = true;
+  try{
+    var now = Date.now();
+    for(var i=0;i<keys.length;i++){
+      var it = outboxMem[keys[i]];
+      if(!it) continue;
+      if(!force && it.nextAt > now) continue;
+      it.tries++;
+      var r = await pushLogRecord(it.payload, { attempts: 1 });
+      if(r.url){
+        var rec = findRecByTs(it.ts);
+        if(!rec){
+          rec = recFromPayload(it.payload, r.url);
+          logArr.unshift(rec);
+          if(logArr.length > 300) logArr.length = 300;
+          prependLogRow(rec);
+        }
+        rec.audio = r.url; rec._pending = false; rec._uploadErr = false; rec._noAudio = false;
+        delete outboxMem[it.ts];
+        outboxDel(it.ts);
+        saveLog(); updateLogRowAudio(rec);
+        console.info("缓存记录补传成功 ts=" + it.ts + " -> " + r.url);
+      }else if(r.fatal){
+        console.warn("缓存记录被服务端拒绝，移出队列 ts=" + it.ts + " : " + r.err);
+        outboxDrop(it.ts, true);
+      }else{
+        it.nextAt = Date.now() + outboxDelay(it.tries);
+        outboxPut(it);
+      }
+      updateOutboxBadge();
+      if(navigator && navigator.onLine === false) break;
+    }
+  }finally{
+    outboxRunning = false;
+  }
+  /* 排下一拍：最近一条到期的时刻；无待办则停表 */
+  var next = Infinity;
+  for(var k in outboxMem){ if(outboxMem[k].nextAt < next) next = outboxMem[k].nextAt; }
+  if(next === Infinity){ updateOutboxBadge(); return; }
+  armOutbox(Math.min(300000, Math.max(1500, next - Date.now())));
 }
 
-async function flushReuploads(){
-  if(!pendingPushes.length){
-    if(pendingTimer){ clearInterval(pendingTimer); pendingTimer = null; }
-    return;
-  }
-  if(navigator && navigator.onLine === false) return;
-  var list = pendingPushes.slice();
-  for(var i=0;i<list.length;i++){
-    var it = list[i];
-    it.n++;
-    var url = "";
-    try{ url = await pushLogToServer(it.payload); }catch(e){ url = ""; }
-    var idx = pendingPushes.indexOf(it);
-    if(url){
-      it.rec.audio = url; it.rec._uploadErr = false; it.rec._noAudio = false;
-      if(idx >= 0) pendingPushes.splice(idx, 1);
-      saveLog(); updateLogRowAudio(it.rec);
-    }else if(it.n >= PUSH_RETRY_MAX && idx >= 0){
-      pendingPushes.splice(idx, 1);   // 彻底放弃，保留"上传失败"标记供人工核对
+function initOutbox(){
+  var badge = $("outboxBadge");
+  if(badge) badge.addEventListener("click", function(){
+    if(!outboxCount()) return;
+    toast("正在重试上传…");
+    flushOutbox(true);
+  });
+  outboxAll().then(function(items){
+    var n = 0;
+    for(var i=0;i<items.length;i++){
+      var it = items[i];
+      if(it && it.ts != null){ outboxMem[it.ts] = it; n++; }
     }
-  }
+    /* 对齐 UI：队列里的标「待上传」；不在队列的（上次已完成或已淘汰）清掉残留标记 */
+    var changed = false;
+    for(var j=0;j<logArr.length;j++){
+      var rec = logArr[j];
+      if(!rec || rec.timeTs == null) continue;
+      var ts = String(rec.timeTs);
+      if(outboxMem[ts]){
+        if(!rec.audio){ rec._pending = true; rec._uploadErr = false; changed = true; }
+      }else if(rec._pending){
+        rec._pending = false;
+        if(!rec.audio) rec._uploadErr = true;
+        changed = true;
+      }
+    }
+    if(changed){ saveLog(); renderLog(); }
+    updateOutboxBadge();
+    if(n){ console.info("检测到 " + n + " 条待上传记录（含音频），开始后台补传"); armOutbox(1200); }
+  });
+  window.addEventListener("online", function(){
+    if(outboxCount()){ console.info("网络恢复，立即补传 " + outboxCount() + " 条"); armOutbox(600); }
+  });
+  document.addEventListener("visibilitychange", function(){
+    if(document.visibilityState === "visible" && outboxCount()) armOutbox(600);
+  });
+  /* 兜底心跳：后台标签页的定时器可能被浏览器冻结，回前台/每分钟对齐一次 */
+  setInterval(function(){
+    if(outboxCount() && !outboxTimer) armOutbox(1000);
+  }, 60000);
 }
+initOutbox();
+window.qsOutbox = function(){
+  var out = [];
+  for(var k in outboxMem) out.push({ ts: k, tries: outboxMem[k].tries, bytes: outboxMem[k].bytes,
+                                     nextInMs: outboxMem[k].nextAt - Date.now(), tag: outboxMem[k].payload && outboxMem[k].payload.tag });
+  return { count: out.length, bytes: outboxBytesTotal(), items: out };
+};
 
 // 为本地 logArr 中缺失音频 URL 的记录，按日期从服务端回填（最多最近 14 天）。
 // 服务端 DB 的 ts 存的是 str(timeTs)，这里用 String(rec.timeTs) 对齐匹配。
@@ -572,7 +754,7 @@ function resolveAudioUrls(){
         var r=logArr[j];
         if(!r || (typeof r.audio === "string" && r.audio)) continue;
         var au = map[String(r.timeTs)];
-        if(au){ r.audio = au; r._uploadErr=false; dirty=true; }
+        if(au){ r.audio = au; r._uploadErr=false; r._pending=false; dirty=true; }
       }
       if(dirty){ saveLog(); renderLog(); }
       next(idx+1);
@@ -800,11 +982,13 @@ async function closeAndSaveSession(){
       address: _addr   // 客户端已转换好的地址，服务端直接写入日志，不再重复解析
     };
     pushLogToServer(upPayload).then(function(audioUrl){
-      if(audioUrl){ rec.audio = audioUrl; rec._uploadErr = false; rec._noAudio = false; }
+      if(audioUrl){ rec.audio = audioUrl; rec._uploadErr = false; rec._pending = false; rec._noAudio = false; }
       else if(!hasAudio){ rec._uploadErr = false; rec._noAudio = true; }  // 本来就没样本：不算上传失败
       else {
-        rec._uploadErr = true; dropCount("upErr");
-        scheduleReupload(rec, upPayload);   // 还有样本：进队列继续试，不把这一条永久判死
+        /* 有样本但没传上去：先落 IndexedDB 缓存，标「待上传」，后台无限期补传。
+         * 用户此刻看到的只是"已缓存"，采集与播放都不受影响。 */
+        rec._pending = true; rec._uploadErr = false; dropCount("upErr");
+        scheduleReupload(rec, upPayload);
       }
       saveLog(); updateLogRowAudio(rec);
     });
@@ -2013,6 +2197,7 @@ function auCellHtml(r){
       '<button type="button" class="au-btn au-ico" title="降噪清晰播放" onclick="playClearAudio(\''+js+'\',\''+dur+'\')">✨</button>';
   }
   if(r && r._uploadErr) return '<span style="color:#c00;font-size:11px">上传失败</span>';
+  if(r && r._pending) return '<span class="muted" title="录音已缓存在本机，服务端恢复后自动补传，不影响继续使用">待上传（已缓存）</span>';
   if(r && r._noAudio) return '<span class="muted" title="检测到事件，但当时没有可用样本">无样本</span>';
   if(r && r.audio === "") return '<span class="muted">上传中…</span>';
   return '<span class="muted">—</span>';
@@ -2054,6 +2239,7 @@ async function delLog(ts){
   try{ await fetch(apiUrl("/api/log/del"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({timeTs:String(ts)})}); }
   catch(e){ console.warn("删除后端日志失败", e); }
   logArr = logArr.filter(function(x){ return x.timeTs !== ts; });
+  if(outboxMem[String(ts)]) outboxDrop(ts, false);   // 用户主动删了这条，缓存队列里也别再补传
   saveLog(); removeLogRow(ts);
   toast("已删除该条日志");
 }
@@ -2116,7 +2302,9 @@ $("btnStart").addEventListener("click", async function(){
 });
 $("btnClear").addEventListener("click", function(){
   if(logSelCount() > 0){ logSel = {}; }
-  logArr=[]; resetOverSession(); saveLog(); renderLog(); updateDelSelUI(); toast("日志已清空");
+  logArr=[]; resetOverSession();
+  Object.keys(outboxMem).forEach(function(k){ outboxDrop(k, false); });   // 清空日志同步清空待上传缓存
+  saveLog(); renderLog(); updateDelSelUI(); toast("日志已清空");
 });
 (function(){
   var all = $("logChkAll");
