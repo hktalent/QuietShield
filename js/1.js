@@ -81,6 +81,10 @@ function streamAlive(s){
   for(var i=0;i<ts.length;i++){ if(ts[i].readyState !== "live") return false; }
   return true;
 }
+/* 只取到麦克风（摄像头被占用/无权限）时置真：监测照常，视频录制跳过。
+ * 旧实现把音视频放进同一个 getUserMedia，摄像头一失败整个 Promise reject →
+ * 麦克风也拿不到 → 页面看着"监测中"其实一个样本都不采，表现就是"拍巴掌没反应"。 */
+var audioOnlyMode = false;
 function ensureStream(){
   if(combinedStream && streamAlive(combinedStream)) return Promise.resolve(combinedStream);
   if(combinedStream){                        // 轨道已结束：先彻底拆掉旧的分析链再重开
@@ -89,11 +93,25 @@ function ensureStream(){
     resetAudioAnalysis();
     soundLive = false;
   }
-  return navigator.mediaDevices.getUserMedia({
-    video:{ facingMode:"user", width:{ideal:1280}, height:{ideal:720} },
-    audio:{ echoCancellation:false, noiseSuppression:false, autoGainControl:false }
+  var audioC = { echoCancellation:false, noiseSuppression:false, autoGainControl:false };
+  var wantVideo = !($("videoOpt") && !$("videoOpt").checked);
+  var req = wantVideo
+    ? navigator.mediaDevices.getUserMedia({
+        video:{ facingMode:"user", width:{ideal:1280}, height:{ideal:720} }, audio: audioC })
+    : navigator.mediaDevices.getUserMedia({ audio: audioC });
+  return req.catch(function(err){
+    if(!wantVideo) throw err;                // 用户本来就不要视频：直接报麦克风的错
+    /* 音视频一起取流失败：绝大多数是摄像头不可用（被别的 App 占用 / 无权限 / 无设备）。
+     * 关键是把麦克风单独再要一次——噪声取证不能因为录像失败就整体瘫痪。 */
+    console.warn("[采集] 音视频一起取流失败，退回仅麦克风", err && (err.name+": "+err.message));
+    return navigator.mediaDevices.getUserMedia({ audio: audioC }).then(function(s){
+      audioOnlyMode = true;
+      try{ toast("⚠️摄像头不可用（" + ((err && err.name) || "错误") + "），已改为仅麦克风采集，噪声监测照常"); }catch(e){}
+      return s;
+    });
   }).then(function(stream){
     combinedStream = stream;
+    if(stream.getVideoTracks && stream.getVideoTracks().length) audioOnlyMode = false;
     initAudioAnalysis(stream);           // 同一路音频轨道 → 噪声分析
     var pv = $("preview");
     if(pv && "srcObject" in pv) pv.srcObject = stream;   // 同一路视频 → 预览
@@ -275,6 +293,8 @@ function computeDb(){
   var detectDb = _pend > db ? _pend : db;
   DB.value = db;
   DB.detect = detectDb;
+  // 采集链是否真的在收声音：任何一个通道超过 25dB 就算"听得到"（房间底噪远高于 20dB 的静音值）
+  if(detectDb > 25 || db > 25) _lastAudibleTs = Date.now();
   S.sound = Math.max(0, Math.min(1,(db-20)/70));
 
   scopeBuf = [];
@@ -394,6 +414,48 @@ window.qsState = function(){
   };
 };
 window.qsDropReset = function(){ for(var k in qsDrop) qsDrop[k]=0; try{ localStorage.removeItem("qs_drop_stats"); }catch(e){} return qsDrop; };
+
+/* ===== 采集自检（页面上直接可看，不用开控制台）=====
+ * 目的：拍一下巴掌就能判断"是没识别、还是识别了但被丢弃/被压制"。
+ * 一行显示：监测状态 · 现在/峰值 dB · 背景 · 触发线 · 结束线 · 压制剩余 · 采集链 · 漏记计数
+ */
+var _lastAudibleTs = 0;          // 最近一次听到"有声音"的时刻（判采集链是否静音卡死）
+var _silentSinceTs = 0;
+function captureHealth(){
+  var ctxState = audioCtx ? audioCtx.state : "无";
+  var trk = "", alive = false;
+  try{
+    if(combinedStream && combinedStream.getAudioTracks){
+      var at = combinedStream.getAudioTracks()[0];
+      if(at){ trk = at.readyState; alive = at.readyState === "live"; }
+    }
+  }catch(e){}
+  return { ctx: ctxState, track: trk || "无", alive: alive,
+           audibleAgoSec: _lastAudibleTs ? Math.round((Date.now()-_lastAudibleTs)/1000) : -1 };
+}
+function renderDiag(){
+  var el = document.getElementById("qsDiag");
+  if(!el) return;
+  var s = window.qsState();
+  var h = captureHealth();
+  var holdLeft = s.holdUntil && s.holdUntil > Date.now() ? Math.ceil((s.holdUntil - Date.now())/1000) : 0;
+  var bad = running && (!h.alive || h.ctx !== "running" || (s.db <= 22 && holdLeft === 0 && h.audibleAgoSec > 30));
+  var parts = [];
+  parts.push(running ? "监测中" : "未监测");
+  parts.push("现在 " + s.db.toFixed(0) + "dB");
+  if(DB.detect != null) parts.push("峰 " + (+DB.detect).toFixed(0) + "dB");
+  parts.push("背景 " + s.floor.toFixed(0));
+  parts.push("触发 " + s.trig.toFixed(0));
+  parts.push("结束 " + s.release.toFixed(0));
+  if(holdLeft) parts.push("压制剩 " + holdLeft + "s");
+  if(needRearm) parts.push("等间歇");
+  parts.push("采集 " + (h.alive ? (h.ctx === "running" ? "正常" : h.ctx) : "已断开"));
+  parts.push("漏记 短" + s.drop.short + "/低" + s.drop.lowPeak + "/无" + s.drop.noAudio + "/传" + s.drop.upErr);
+  el.textContent = parts.join(" · ");
+  el.className = "diag" + (bad ? " diag-bad" : "");
+}
+setInterval(renderDiag, 1000);
+window.qsHealth = captureHealth;   // 控制台/自动化可直接查采集链状态
 
 function loadLog(){
   try{ var r=JSON.parse(localStorage.getItem("sm_log")||"[]"); if(Array.isArray(r)) logArr=r; }catch(e){ logArr=[]; }
@@ -1087,7 +1149,14 @@ function processOverThreshold(currentDb){
     }
     // 持续噪声节流：连续多段被 60 秒硬切（说明环境一直高于触发线）时，
     // 5 分钟内不再重复落样本；只有电平比持续段高出 SUSTAIN_RISE_DB 才恢复触发，避免漏掉真事件。
-    if(nowTs < sustainedHoldUntilTs && currentDb < sustainedLevel + SUSTAIN_RISE_DB){ return; }
+    // 修正（2026-12-08）：旧写法只跟 sustainedLevel 比，一旦上一段把 sustainedLevel 抬得很高
+    // （例如风扇段均值 78dB），压制期内 70dB 的拍手也会被当成"没升高"直接 return，
+    // 表现就是"拍巴掌完全没反应"。这里改为与「压制电平」和「触发线」两者取小——
+    // 只要明显高于当前触发线（+6dB）就算真事件，照常穿透压制。
+    if(nowTs < sustainedHoldUntilTs){
+      var holdLimit = Math.min(sustainedLevel + SUSTAIN_RISE_DB, trigLevel + SUSTAIN_RISE_DB);
+      if(currentDb < holdLimit) return;
+    }
     var impulseLevel = trigLevel + IMPULSE_MARGIN_DB;
     var pass = currentDb > trigLevel;
     var impulse = currentDb >= impulseLevel;
@@ -1222,6 +1291,25 @@ function streamWatchdog(){
   if(_wdBusy) return;
   if(audioCtx && audioCtx.state === "suspended"){
     try{ audioCtx.resume(); }catch(e){}
+  }
+  /* 静音卡死检测：轨道 live、AudioContext running，但 20 秒内一帧都没超过 25dB
+   * （正常房间底噪就有 25~45dB）——说明这条链其实已经不出数据了：Safari 在系统音频中断、
+   * 设备切换、长时间后台之后会出现这种"看着正常、其实全 0"的状态。
+   * 旧版只看 readyState/state，正好漏掉这一种，页面显示"监测中"却一个事件都不识别。 */
+  if(running && _lastAudibleTs && now - _lastAudibleTs > 20000 && DB.detect <= 22){
+    if(now - _wdToastTs > 60000){
+      _wdToastTs = now;
+      toast("采集通道已静音 20 秒，正在重开麦克风…");
+    }
+    _wdLast = now + 5000;     // 静音自愈不走 5 秒节流里的重复判定
+    if(!_wdBusy && _wdFail < 3){
+      _wdBusy = true;
+      _lastAudibleTs = now;   // 给恢复留出观察窗口，避免每 5 秒重开一次
+      recoverStream().then(function(ok){ if(!ok) _wdFail++; else _wdFail = 0; })
+        .catch(function(){ _wdFail++; })
+        .then(function(){ _wdBusy = false; });
+    }
+    return;
   }
   if(streamAlive(combinedStream) && audioCtx && audioCtx.state === "running") { _wdFail = 0; return; }
   if(!running) return;
@@ -2062,7 +2150,7 @@ async function startMonitor(){
     await ensureStream();
     if(stopPending){ stopPending=false; startPending=false; toast("已取消启动"); return; }
     running=true;
-    var wantVideo = !($("videoOpt") && !$("videoOpt").checked);   // 默认勾选=录视频
+    var wantVideo = !($("videoOpt") && !$("videoOpt").checked) && !audioOnlyMode;   // 默认勾选=录视频；摄像头不可用时只采集麦克风
     $("btnStart").textContent = wantVideo ? "监测+录像中 · 停止" : "监测中 · 停止";
     $("btnStart").className="btn red";
     if(audioCtx) audioCtx.resume();

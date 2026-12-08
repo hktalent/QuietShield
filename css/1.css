@@ -354,3 +354,8 @@ table.admin-tbl td.ops button.danger{color:var(--red);border-color:rgba(239,68,6
   .authbar{padding:4px 10px;font-size:11px}
   .authbar .ab-l,.authbar .ab-out{padding:3px 8px;font-size:11px}
 }
+
+/* ===== 采集自检条（监测台）=====
+ * 一行密集数据，用等宽字体；异常（采集链断开/静音）转橙色，提醒这不是"没人吵"而是"没在收音"。 */
+.diag{font-family:var(--mono);font-size:10px;color:#7C8B98;margin-top:6px;line-height:1.6;word-break:break-all}
+.diag.diag-bad{color:#F5A623}
