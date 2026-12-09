@@ -79,9 +79,8 @@
       td5.className = "au";
       if (r.audio) {
         var a = r.audio;
-        td5.appendChild(mkBtn("▶", "原始播放", function () { playRawAudio(a); }));
+        // 2026-12-09：只保留「5倍音量播放」；原始播放 / 降噪清晰播放 已按要求隐藏
         td5.appendChild(mkBtn("🔊", "5倍音量播放", function () { playBoostAudio(a); }));
-        td5.appendChild(mkBtn("✨", "降噪清晰播放", function () { playClearAudio(a); }));
       } else {
         td5.textContent = "无录音";
         td5.style.color = "#888";

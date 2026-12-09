@@ -291,7 +291,7 @@ LOC_PENDING = "—"
 # 分页外壳标记：写在文件开头 300 字节内，用于区分「外壳」与旧版整文件日志
 SHELL_MARK = 'name="qs-shell"'
 # 静态资源版本号：写进日志页 URL，强制浏览器取最新 CSS/JS（避免旧脚本不带标签过滤参数）
-ASSET_VER = "20261208e"
+ASSET_VER = "20261209a"
 
 
 PAGE_SIZE = 20           # 每页最多显示条数
@@ -1536,9 +1536,8 @@ def build_evidence_html(start, end, tag="", uid=None):
             audios.append(data_url)
         loc = html.escape(r.get("locTitle") or "", quote=True)
         if idx >= 0:
-            au = (f'<button class="au-btn" data-i="{idx}" data-mode="raw" title="原始播放">▶</button>'
-                  f'<button class="au-btn" data-i="{idx}" data-mode="boost" title="5倍音量播放">🔊</button>'
-                  f'<button class="au-btn" data-i="{idx}" data-mode="clear" title="降噪清晰播放">✨</button>')
+            # 2026-12-09：录音列只保留「5倍音量播放」
+            au = f'<button class="au-btn" data-i="{idx}" data-mode="boost" title="5倍音量播放">🔊</button>'
         else:
             au = '<span style="color:#888">无录音</span>'
         rows.append(
@@ -1589,7 +1588,7 @@ tr:nth-child(even) td{{background:#fafbfd}}
 {''.join(rows) or '<tr><td colspan="7" style="color:#888">该区间暂无记录</td></tr>'}
 </tbody>
 </table>
-<p class="note">本文件为独立静态证据包：录音已以 dataURL 内嵌，无需服务器即可播放与存档。按钮 ▶ 原始播放、🔊 5 倍音量、✨ 降噪清晰播放。</p>
+<p class="note">本文件为独立静态证据包：录音已以 dataURL 内嵌，无需服务器即可播放与存档。点击 🔊 以 5 倍音量播放。</p>
 <script>
 {player}
 var __AUDIOS = {audio_json};
@@ -1683,7 +1682,7 @@ def build_offline_log_html(meta):
 <tbody id="logBody"></tbody>
 </table>
 <div class="pgbar" id="pgbar2"></div>
-<p class="note">本文件与同目录 js/、data/、audio/ 构成离线证据包：双击 index.html 即可分页浏览，原始播放可直接收听；「5 倍音量 / 降噪清晰」需通过本地服务器打开（浏览器安全策略禁止在 file:// 下读取并处理本地音频），例如在该目录执行 python3 -m http.server 8000 后访问 http://localhost:8000/ 。</p>
+<p class="note">本文件与同目录 js/、data/、audio/ 构成离线证据包：双击 index.html 即可分页浏览。点击 🔊 以 5 倍音量播放；该播放需通过本地服务器打开（浏览器安全策略禁止在 file:// 下读取并处理本地音频），例如在该目录执行 python3 -m http.server 8000 后访问 http://localhost:8000/ 。</p>
 <script src="data/log.js"></script>
 <script src="js/player.js"></script>
 <script src="js/offline.js"></script>

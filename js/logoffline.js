@@ -46,16 +46,9 @@
       return td;
     }
     var src = audioSrc(r);
-    // 原生播放器：file:// 双击也能直接播放原始录音
-    var au = document.createElement("audio");
-    au.controls = true;
-    au.preload = "none";
-    au.src = src;
-    td.appendChild(au);
+    // 2026-12-09：录音列只保留「5倍音量播放」，不再渲染原生 <audio> 与另外两种模式
     var modes = [
-      ["▶", "原始播放", "playRawAudio"],
-      ["🔊", "5倍音量播放", "playBoostAudio"],
-      ["✨", "降噪清晰播放", "playClearAudio"]
+      ["🔊", "5倍音量播放", "playBoostAudio"]
     ];
     modes.forEach(function (m) {
       var b = document.createElement("button");

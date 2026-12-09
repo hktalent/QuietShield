@@ -2294,15 +2294,13 @@ function removeLogRow(ts){
   $("logCnt").textContent=logArr.length+" 条";
   if(!logArr.length) renderLog();
 }
-// 依据记录的音频状态渲染录音列：有 URL → 原生播放 + 三种模式；否则显示上传中/失败/无
+// 依据记录的音频状态渲染录音列：有 URL → 只留「5倍音量播放」；否则显示上传中/失败/无
+// 2026-12-09：按用户要求隐藏原生 <audio> 播放器与「原始播放 / 降噪清晰播放」，录音列只保留一个按钮
 function auCellHtml(r){
   if(r && r.audio && /^(\/|https?:)/.test(r.audio)){
-    var u=r.audio, esc=u.replace(/"/g,'&quot;'), js=u.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+    var u=r.audio, js=u.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
     var dur = String(r.durationSec||"").replace(/[^0-9.]/g, "");
-    return '<audio controls preload="none" data-dur="'+dur+'" src="'+esc+'"></audio>'+
-      '<br><button type="button" class="au-btn au-ico" title="原始播放" onclick="playRawAudio(\''+js+'\',\''+dur+'\')">▶</button>'+
-      '<button type="button" class="au-btn au-ico" title="5倍音量播放" onclick="playBoostAudio(\''+js+'\',\''+dur+'\')">🔊</button>'+
-      '<button type="button" class="au-btn au-ico" title="降噪清晰播放" onclick="playClearAudio(\''+js+'\',\''+dur+'\')">✨</button>';
+    return '<button type="button" class="au-btn au-ico" title="5倍音量播放" onclick="playBoostAudio(\''+js+'\',\''+dur+'\')">🔊</button>';
   }
   if(r && r._uploadErr) return '<span style="color:#c00;font-size:11px">上传失败</span>';
   if(r && r._pending) return '<span class="muted" title="录音已缓存在本机，服务端恢复后自动补传，不影响继续使用">待上传（已缓存）</span>';
@@ -2362,7 +2360,7 @@ async function exportHtmlReport(){
     var au = (rec.audio && /^(\/|https?:)/.test(rec.audio)) ? rec.audio : "";
     if(au && au.charAt(0)==="/") au = (location.origin||"") + au;   // 导出文件可能在别处打开，补全绝对地址
     var audioHtml = au
-      ? `<audio controls preload="none" style="height:28px;max-width:240px;" src="${au}">不支持播放</audio><br><button class="au-ico" title="5倍音量播放" onclick="playBoostAudio('${au}','${rec.durationSec||""}')">🔊</button><button class="au-ico" title="降噪清晰播放" onclick="playClearAudio('${au}','${rec.durationSec||""}')">✨</button>`
+      ? `<button class="au-ico" title="5倍音量播放" onclick="playBoostAudio('${au}','${rec.durationSec||""}')">🔊</button>`
       : '<span style="color:#888">无录音片段</span>';
     var locTip = rec.address ? (rec.address+"（"+rec.lat+", "+rec.lon+"）") : ((rec.lat!=null?rec.lat:"--")+", "+(rec.lon!=null?rec.lon:"--"));
     rows += `<tr style="border-bottom:#ccc 1px solid;">
