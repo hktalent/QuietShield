@@ -758,6 +758,33 @@ CREATE TABLE IF NOT EXISTS sessions(
     ip TEXT,
     ua TEXT
 );
+-- 多终端远程控制：同账号下每台终端登记一行（心跳刷新），指令经服务端中转
+CREATE TABLE IF NOT EXISTS devices(
+    uid INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    name TEXT,
+    platform TEXT,
+    ip TEXT,
+    ua TEXT,
+    first_seen REAL,
+    last_seen REAL,
+    state TEXT,
+    PRIMARY KEY(uid, device_id)
+);
+CREATE TABLE IF NOT EXISTS device_cmd(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    cmd TEXT NOT NULL,
+    args TEXT,
+    created REAL,
+    created_by TEXT,
+    delivered REAL,
+    acked REAL,
+    ok INTEGER,
+    result TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_devcmd_target ON device_cmd(uid, target, acked);
 """
 
 
@@ -1906,6 +1933,208 @@ def audit(kind, **kw):
                 f.write(line + "\n")
     except Exception:
         pass
+
+
+# ---------------- 同账号多终端：设备登记 + 指令中转 ----------------
+# 设计要点：
+#   1) 指令只走服务端排队，不做 P2P——两端都在 NAT 后，P2P 需要 STUN/TURN，
+#      代价远大于收益；轮询间隔 4 秒，实际体感是"点完一两秒另一台就动了"。
+#   2) 指令必须"到期作废"：终端离线半小时后上线，不该突然开始录音。
+#   3) 只允许同一 uid 的设备互相控制，targets 一律在服务端按 uid 校验。
+DEVICE_ONLINE_SEC = 30        # 超过 30 秒没心跳即视为离线（前台 4 秒一次、后台约 15 秒一次）
+DEVICE_CMD_TTL_SEC = 120      # 指令有效期：2 分钟没被取走就作废
+DEVICE_CMD_KEEP_DAYS = 7      # 指令历史保留天数
+DEVICE_MAX_TARGETS = 20       # 单次最多下发给 20 台
+DEVICE_CMDS = ("start", "stop", "ping")
+
+
+def device_gc():
+    """清掉过期的历史指令，避免表无限增长"""
+    try:
+        init_db()
+        cutoff = time.time() - DEVICE_CMD_KEEP_DAYS * 86400
+        with _db_lock:
+            con = _db_conn()
+            try:
+                con.execute("DELETE FROM device_cmd WHERE created < ?", (cutoff,))
+                con.commit()
+            finally:
+                con.close()
+    except Exception:
+        pass
+
+
+def device_touch(uid, device_id, name="", platform="", ip="", ua="", state=None):
+    """登记/刷新一台终端的心跳。state 为前端上报的运行状态（JSON 小对象）"""
+    uid = int(uid or 0)
+    device_id = safe_token(str(device_id or ""), fallback="")
+    if not uid or not device_id:
+        return False
+    st = ""
+    if state is not None:
+        try:
+            st = json.dumps(state, ensure_ascii=False, default=str)[:2000]
+        except Exception:
+            st = ""
+    now = time.time()
+    init_db()
+    with _db_lock:
+        con = _db_conn()
+        try:
+            con.execute(
+                "INSERT INTO devices(uid,device_id,name,platform,ip,ua,first_seen,last_seen,state)"
+                " VALUES(?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(uid,device_id) DO UPDATE SET"
+                " name=excluded.name, platform=excluded.platform, ip=excluded.ip,"
+                " ua=excluded.ua, last_seen=excluded.last_seen,"
+                " state=CASE WHEN excluded.state='' THEN devices.state ELSE excluded.state END",
+                (uid, device_id, str(name or "")[:64], str(platform or "")[:64],
+                 str(ip or "")[:64], str(ua or "")[:300], now, now, st))
+            con.commit()
+        finally:
+            con.close()
+    return True
+
+
+def _device_last_cmd(con, uid, device_id):
+    r = con.execute(
+        "SELECT id,cmd,created,acked,ok,result FROM device_cmd"
+        " WHERE uid=? AND target=? ORDER BY id DESC LIMIT 1", (uid, device_id)).fetchone()
+    if not r:
+        return None
+    return {"id": r["id"], "cmd": r["cmd"], "at": _ts_text(r["created"]),
+            "acked": bool(r["acked"]), "ok": (None if r["ok"] is None else bool(r["ok"])),
+            "result": r["result"] or ""}
+
+
+def _ts_text(t):
+    try:
+        return datetime.fromtimestamp(float(t)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def device_list_for(uid, exclude=""):
+    """同账号终端清单（附带在线状态与最近一次指令结果）"""
+    uid = int(uid or 0)
+    if not uid:
+        return []
+    init_db()
+    now = time.time()
+    out = []
+    with _db_lock:
+        con = _db_conn()
+        try:
+            rows = con.execute(
+                "SELECT device_id,name,platform,ip,ua,first_seen,last_seen,state FROM devices"
+                " WHERE uid=? ORDER BY last_seen DESC", (uid,)).fetchall()
+            for r in rows:
+                if exclude and r["device_id"] == exclude:
+                    continue
+                try:
+                    st = json.loads(r["state"] or "{}")
+                except Exception:
+                    st = {}
+                out.append({
+                    "deviceId": r["device_id"],
+                    "name": r["name"] or "",
+                    "platform": r["platform"] or "",
+                    "ip": r["ip"] or "",
+                    "online": bool(r["last_seen"] and (now - float(r["last_seen"])) <= DEVICE_ONLINE_SEC),
+                    "lastSeen": _ts_text(r["last_seen"]),
+                    "state": st if isinstance(st, dict) else {},
+                    "lastCmd": _device_last_cmd(con, uid, r["device_id"]),
+                })
+        finally:
+            con.close()
+    return out
+
+
+def device_enqueue(uid, targets, cmd, args=None, by="", ip=""):
+    """把指令投进目标终端的收件箱；返回实际排队的数量"""
+    uid = int(uid or 0)
+    cmd = str(cmd or "")
+    if not uid or cmd not in DEVICE_CMDS:
+        return 0
+    now = time.time()
+    ok_ids = []
+    with _db_lock:
+        con = _db_conn()
+        try:
+            have = {r["device_id"] for r in con.execute(
+                "SELECT device_id FROM devices WHERE uid=?", (uid,)).fetchall()}
+            for t in (targets or [])[:DEVICE_MAX_TARGETS]:
+                t = safe_token(str(t or ""), fallback="")
+                if t and t in have:
+                    con.execute(
+                        "INSERT INTO device_cmd(uid,target,cmd,args,created,created_by)"
+                        " VALUES(?,?,?,?,?,?)",
+                        (uid, t, cmd, json.dumps(args or {}, ensure_ascii=False)[:1000], now, str(by or "")[:64]))
+                    ok_ids.append(t)
+            con.commit()
+        finally:
+            con.close()
+    if ok_ids:
+        audit("device_cmd", uid=uid, ip=ip, cmd=cmd, targets=ok_ids, args=args or {})
+    return len(ok_ids)
+
+
+def device_take(uid, device_id):
+    """取走发给本终端、仍有效且未确认的指令（取走时打 delivered 标记，避免重复执行）"""
+    uid = int(uid or 0)
+    device_id = safe_token(str(device_id or ""), fallback="")
+    if not uid or not device_id:
+        return []
+    now = time.time()
+    out = []
+    with _db_lock:
+        con = _db_conn()
+        try:
+            rows = con.execute(
+                "SELECT id,cmd,args,created FROM device_cmd"
+                " WHERE uid=? AND target=? AND acked IS NULL AND created>=?"
+                " ORDER BY id ASC LIMIT 10", (uid, device_id, now - DEVICE_CMD_TTL_SEC)).fetchall()
+            for r in rows:
+                try:
+                    a = json.loads(r["args"] or "{}")
+                except Exception:
+                    a = {}
+                out.append({"id": r["id"], "cmd": r["cmd"], "args": a, "at": _ts_text(r["created"])})
+                con.execute("UPDATE device_cmd SET delivered=? WHERE id=?", (now, r["id"]))
+            con.commit()
+        finally:
+            con.close()
+    return out
+
+
+def device_ack(uid, device_id, items):
+    """终端回报指令执行结果。只允许确认自己名下的指令"""
+    uid = int(uid or 0)
+    device_id = safe_token(str(device_id or ""), fallback="")
+    if not uid or not device_id or not isinstance(items, list):
+        return 0
+    now = time.time()
+    n = 0
+    with _db_lock:
+        con = _db_conn()
+        try:
+            for it in items[:20]:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    cid = int(it.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                ok = 1 if it.get("ok") else 0
+                res = str(it.get("result") or "")[:300]
+                cur = con.execute(
+                    "UPDATE device_cmd SET acked=?, ok=?, result=?"
+                    " WHERE id=? AND uid=? AND target=?", (now, ok, res, cid, uid, device_id))
+                n += cur.rowcount or 0
+            con.commit()
+        finally:
+            con.close()
+    return n
 
 
 def latest_location_line(date=None, tag=""):
@@ -3695,6 +3924,114 @@ class MyHandler(SimpleHTTPRequestHandler):
         audit("restore", uid=user.get("uid"), ip=self.client_address[0], ts=done, restored=n)
         self._send_json({"ok": True, "restored": n, "count": len(done)})
 
+    # ---------------- 同账号多终端远程控制 ----------------
+    def _device_ip(self):
+        xff = (self.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()[:64]
+        return self.client_address[0]
+
+    def _json_body(self, limit=32 * 1024):
+        body = self._read_body_capped(limit, "请求体过大")
+        if body is None:
+            return None
+        try:
+            obj = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            obj = None
+        if not isinstance(obj, dict):
+            self._send_json({"ok": False, "err": "请求体必须是 JSON 对象"}, 400)
+            return None
+        return obj
+
+    def _handle_device_beat(self):
+        """终端心跳：上报自身状态 + 顺手领走待执行指令（省一次轮询）"""
+        user = self.current_user()
+        if not user:
+            self._deny()
+            return
+        payload = self._json_body()
+        if payload is None:
+            return
+        uid = int(user.get("uid") or 0)
+        did = safe_token(str(payload.get("deviceId") or ""), fallback="")
+        if not did:
+            self._send_json({"ok": False, "err": "deviceId 无效"}, 400)
+            return
+        state = payload.get("state") if isinstance(payload.get("state"), dict) else {}
+        # 只保留必要字段，避免被塞进任意大对象
+        keep = {}
+        for k in ("monitoring", "tag", "db", "peak", "uptime", "version", "audio"):
+            if k in state:
+                keep[k] = state.get(k)
+        device_touch(uid, did, payload.get("name"), payload.get("platform"),
+                     self._device_ip(), self.headers.get("User-Agent") or "", keep)
+        cmds = device_take(uid, did)
+        self._send_json({
+            "ok": True,
+            "serverTime": int(time.time() * 1000),
+            "onlineSec": DEVICE_ONLINE_SEC,
+            "devices": device_list_for(uid, exclude=did),
+            "cmds": cmds,
+        })
+
+    def _handle_devices_list(self, parsed):
+        user = self.current_user()
+        if not user:
+            self._deny()
+            return
+        uid = int(user.get("uid") or 0)
+        qs = parse_qs(parsed.query or "")
+        exclude = safe_token(str((qs.get("deviceId") or [""])[0]), fallback="")
+        self._send_json({"ok": True, "onlineSec": DEVICE_ONLINE_SEC,
+                         "devices": device_list_for(uid, exclude=exclude)})
+
+    def _handle_device_cmd(self):
+        """下发指令：只能发给同 uid 已登记的终端"""
+        user = self.current_user()
+        if not user:
+            self._deny()
+            return
+        payload = self._json_body(16 * 1024)
+        if payload is None:
+            return
+        uid = int(user.get("uid") or 0)
+        cmd = str(payload.get("cmd") or "")
+        if cmd not in DEVICE_CMDS:
+            self._send_json({"ok": False, "err": "不支持的指令"}, 400)
+            return
+        targets = payload.get("targets")
+        if not isinstance(targets, list) or not targets:
+            self._send_json({"ok": False, "err": "请选择至少一台终端"}, 400)
+            return
+        if len(targets) > DEVICE_MAX_TARGETS:
+            self._send_json({"ok": False, "err": f"单次最多 {DEVICE_MAX_TARGETS} 台"}, 400)
+            return
+        args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+        n = device_enqueue(uid, targets, cmd, args,
+                           by=str(payload.get("deviceId") or ""), ip=self._device_ip())
+        if not n:
+            self._send_json({"ok": False, "err": "目标终端不属于当前账号或已失效"}, 403)
+            return
+        self._send_json({"ok": True, "queued": n, "cmd": cmd})
+
+    def _handle_device_ack(self):
+        """终端回报执行结果"""
+        user = self.current_user()
+        if not user:
+            self._deny()
+            return
+        payload = self._json_body()
+        if payload is None:
+            return
+        uid = int(user.get("uid") or 0)
+        did = safe_token(str(payload.get("deviceId") or ""), fallback="")
+        if not did:
+            self._send_json({"ok": False, "err": "deviceId 无效"}, 400)
+            return
+        n = device_ack(uid, did, payload.get("results"))
+        self._send_json({"ok": True, "acked": n})
+
     def _send_json(self, obj, code=200):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -3850,6 +4187,9 @@ class MyHandler(SimpleHTTPRequestHandler):
         if path == "/api/trash/list":
             self._handle_trash_list()
             return
+        if path == "/api/devices":
+            self._handle_devices_list(parsed)
+            return
         if path == "/api/videos":
             self._handle_videos_list()
             return
@@ -3927,6 +4267,15 @@ class MyHandler(SimpleHTTPRequestHandler):
             if path == "/api/trash/restore":
                 self._handle_trash_restore()
                 return
+            if path == "/api/devices/beat":
+                self._handle_device_beat()
+                return
+            if path == "/api/devices/command":
+                self._handle_device_cmd()
+                return
+            if path == "/api/devices/ack":
+                self._handle_device_ack()
+                return
             if path == "/api/config":
                 # 全局设置（录音是否放大保存）对所有设备生效，只允许管理员改
                 if self.current_user().get("role") != "admin":
@@ -3997,6 +4346,7 @@ if __name__ == "__main__":
     refresh_tag_shells()        # 按标签补齐每天独立日志页（每个标签日常 + 凌晨）
     refresh_shell_assets()      # 日志页 CSS/JS 加版本号，避免浏览器用旧脚本串标签
     cleanup_stale_norm_files()  # 清理上次被杀时残留的 *.norm.* 中间文件
+    device_gc()                 # 清理过期的远程控制指令（保留 7 天）
     refresh_shell_markup()      # 日志页升级为带「当日波形 + 用户条」的新外壳
     refresh_shell_locations()   # 日志页抬头位置：从数据库回填（无定位显示 —）
     print(f'HTTPS server running on https://{ADDR[0]}:{ADDR[1]}（本机可访问 / 局域网可用）')

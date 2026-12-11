@@ -359,3 +359,19 @@ table.admin-tbl td.ops button.danger{color:var(--red);border-color:rgba(239,68,6
  * 一行密集数据，用等宽字体；异常（采集链断开/静音）转橙色，提醒这不是"没人吵"而是"没在收音"。 */
 .diag{font-family:var(--mono);font-size:10px;color:#7C8B98;margin-top:6px;line-height:1.6;word-break:break-all}
 .diag.diag-bad{color:#F5A623}
+
+/* ---------- 同账号多终端远程控制面板（2026-12-11） ---------- */
+.dev-list{display:flex;flex-direction:column;gap:6px;margin:6px 0 2px}
+.dev-empty{font-size:12px;color:var(--muted);padding:10px;border:1px dashed var(--line);border-radius:8px;line-height:1.7}
+.dev-row{display:flex;align-items:flex-start;gap:10px;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:var(--panel2);cursor:pointer}
+.dev-row.off{opacity:.62}
+.dev-row:hover{border-color:#2b3d4d}
+.dev-ck{margin-top:3px;width:18px;height:18px;flex:0 0 auto;accent-color:var(--cyan)}
+.dev-main{display:grid;grid-template-columns:1fr auto;gap:2px 10px;flex:1;min-width:0;font-size:12px;line-height:1.6}
+.dev-main b{font-family:var(--mono);font-size:12.5px;color:var(--text);font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.dev-sub{font-size:11px;color:var(--muted);grid-column:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-st{grid-column:2;grid-row:1;font-size:11px;color:var(--green);white-space:nowrap;font-family:var(--mono)}
+.dev-st.gray{color:var(--muted)}
+.dev-run{grid-column:1/-1;font-size:11px;color:#9fb3c6}
+.dev-res{grid-column:1/-1;font-size:11px;color:var(--muted);border-top:1px dashed var(--line);padding-top:3px;margin-top:2px}
+.hint-line{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.6}

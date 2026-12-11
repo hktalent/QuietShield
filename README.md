@@ -230,3 +230,41 @@ QuietShield/
 
 排查"上传了但页面没有"的正确顺序：先 `tail logs/audit.log` 看有没有 `upload` 行 →
 有则再看有没有对应的 `delete` 行（→ 去后台回收站恢复）；都没有才是链路问题。
+
+## 同账号多终端远程控制（2026-12-11）
+
+一个账号可以在多台手机上同时登录、采集；监测台新增「同账号其他终端」面板，勾选后就能让别的终端
+开始/停止采集，执行结果回传显示在面板里。
+
+**为什么走服务端中转、不做 P2P**：两端通常都在 NAT 后面，P2P 要 STUN/TURN、要处理打洞失败，
+收益远小于代价。服务端排队 + 4 秒轮询，点完 1~4 秒对方就动，工程上更可靠。
+
+### 数据表
+
+| 表 | 关键字段 | 说明 |
+|---|---|---|
+| `devices` | uid / device_id / name / platform / ip / ua / last_seen / state | 每台终端一行，心跳 upsert；`state` 存 `{monitoring,tag,db,uptime,version}` |
+| `device_cmd` | uid / target / cmd / args / created / created_by / delivered / acked / ok / result | 指令收件箱，`start` / `stop` / `ping` |
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/devices/beat` | 心跳：上报自身状态，返回**发给我的指令** + 同账号其他终端清单（一次请求两件事） |
+| GET | `/api/devices?deviceId=` | 只查终端清单（面板「刷新列表」用） |
+| POST | `/api/devices/command` | `{targets:[deviceId], cmd:"start\|stop\|ping", args}`，服务端按 uid 校验 targets |
+| POST | `/api/devices/ack` | `{deviceId, results:[{id, ok, result}]}`，只允许确认自己名下的指令 |
+
+### 约束与安全
+
+- 指令只发给**同一 uid 已登记**的终端；别人的 deviceId 一律 403（`device_enqueue` 在库内校验）
+- 指令 **120 秒有效期**：终端离线期间下的指令不会在它上线后突然执行（`device_take` 卡 `created>=now-TTL`）
+- 单次最多 20 台；指令历史保留 7 天，启动时 `device_gc()` 清理
+- 在线判定 30 秒：前台 4 秒心跳，页面在后台（手机锁屏）降频到约 15 秒一次，仍算在线
+- 前端 deviceId 存在 `localStorage.qs_dev_id`，同一台机器多个标签页共用一个 id，清单里只出现一次
+
+### 前端行为
+
+`js/1.js` 末尾的远程控制块负责心跳与执行：收到 `start` 调 `startMonitor()`、`stop` 调 `stopMonitor()`，
+2.5 秒后回读 `running` 再 `ack`，所以面板里显示的是"真的开起来了/没开起来"，不是"命令发出去了"。
+调试入口：控制台 `qsRemote.deviceId()` / `qsRemote.list()` / `qsRemote.send("start")`。

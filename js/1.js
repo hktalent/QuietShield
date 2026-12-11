@@ -2738,4 +2738,282 @@ function initAutoStart(){
 }
 initAutoStart();
 
+/* ================= 同账号多终端远程控制 =================
+ * 每台终端一个稳定 deviceId（存 localStorage），每 4 秒心跳一次：
+ *   上行：本机状态（是否在监测、标签、当前 dB、峰值）
+ *   下行：服务端返回"发给我的指令"（start/stop/ping）→ 执行 → ack 回报结果
+ * 只走服务端中转，不做 P2P：双方多在 NAT 后，P2P 要 STUN/TURN，收益不值当。
+ * 指令有 120 秒有效期，终端离线期间下的指令不会在上线后突然执行。 */
+var DEV_POLL_MS = 4000;
+var devTimer = null, devBusy = false, devIdCache = "";
+var devLastList = [];
+
+function qsDeviceId(){
+  if(devIdCache) return devIdCache;
+  var k = "qs_dev_id";
+  try{
+    var v = localStorage.getItem(k);
+    if(!v || !/^[A-Za-z0-9_-]{8,40}$/.test(v)){
+      v = "dev_" + Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-4);
+      localStorage.setItem(k, v);
+    }
+    devIdCache = v;
+  }catch(e){ devIdCache = "dev_" + Math.random().toString(36).slice(2,12); }
+  return devIdCache;
+}
+
+function devPlatformName(){
+  var ua = navigator.userAgent || "";
+  var os = "未知系统";
+  if(/iPhone|iPod/.test(ua)) os = "iPhone";
+  else if(/iPad/.test(ua)) os = "iPad";
+  else if(/Android/.test(ua)) os = "Android";
+  else if(/Macintosh/.test(ua)) os = "Mac";
+  else if(/Windows/.test(ua)) os = "Windows";
+  else if(/Linux/.test(ua)) os = "Linux";
+  var br = "浏览器";
+  if(/Edg\//.test(ua)) br = "Edge";
+  else if(/Chrome\//.test(ua) && !/Edg\//.test(ua)) br = "Chrome";
+  else if(/Safari\//.test(ua) && !/Chrome\//.test(ua)) br = "Safari";
+  else if(/Firefox\//.test(ua)) br = "Firefox";
+  return os + " · " + br;
+}
+
+function devStateSnapshot(){
+  var st = {
+    monitoring: !!running,
+    tag: ($("tagInput") && $("tagInput").value) ? $("tagInput").value : "",
+    uptime: (running && overSession && overSession.startTs) ? Math.round((Date.now()-overSession.startTs)/1000) : 0,
+    version: "20261211a"
+  };
+  try{
+    var live = (typeof DB !== "undefined" && DB) ? DB.value : null;   // DB.value = 当前实时 dB
+    if(typeof live === "number" && isFinite(live)) st.db = Math.round(live*10)/10;
+  }catch(e){}
+  try{
+    if(overSession && overSession.peakDb > 0) st.peak = Math.round(overSession.peakDb*10)/10;
+  }catch(e){}
+  return st;
+}
+
+function devSend(url, body){
+  return fetch(apiUrl(url), {
+    method:"POST", cache:"no-store",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify(body || {})
+  }).then(function(r){
+    if(r.status === 401) throw new Error("unauth");
+    return r.json().catch(function(){ return {ok:false}; });
+  });
+}
+
+/* 执行服务端下发的指令：start/stop/ping */
+function devRunCmd(c){
+  var cmd = c && c.cmd, args = (c && c.args) || {};
+  function done(ok, text){
+    devSend("/api/devices/ack", {deviceId: qsDeviceId(), results:[{id:c.id, ok:ok, result:text}]}).catch(function(){});
+  }
+  try{
+    if(cmd === "start"){
+      if(args && args.tag){
+        var ti = $("tagInput");
+        if(ti && !ti.value) ti.value = String(args.tag).slice(0,24);
+      }
+      if(running){ done(true, "已在监测中，无需重复启动"); return; }
+      var ok = typeof startMonitor === "function";
+      if(!ok){ done(false, "本机没有监测能力"); return; }
+      startMonitor();
+      setTimeout(function(){
+        done(!!running, running ? "已开始监测" : "启动失败或被权限拦截，请在本机查看提示");
+        devBeat();
+      }, 2500);
+    }else if(cmd === "stop"){
+      if(!running){ done(true, "本来就未在监测"); return; }
+      stopMonitor();
+      setTimeout(function(){
+        done(!running, running ? "停止命令已发出但仍在运行" : "已停止监测");
+        devBeat();
+      }, 2000);
+    }else if(cmd === "ping"){
+      done(true, "在线 · " + devPlatformName());
+    }else{
+      done(false, "未知指令");
+    }
+  }catch(err){
+    done(false, "执行异常：" + ((err && err.message) || err));
+  }
+}
+
+/* 单次心跳：上报自己 + 收指令 + 拿到其他终端清单 */
+function devBeat(){
+  if(devBusy) return Promise.resolve();
+  devBusy = true; devLastBeatTs = Date.now();
+  return devSend("/api/devices/beat", {
+    deviceId: qsDeviceId(),
+    name: devPlatformName(),
+    platform: devPlatformName(),
+    state: devStateSnapshot()
+  }).then(function(res){
+    devBusy = false;
+    if(!res || !res.ok) return;
+    var cmds = res.cmds || [];
+    for(var i=0;i<cmds.length;i++) devRunCmd(cmds[i]);
+    devRender(res.devices || [], res.onlineSec || 15);
+  }).catch(function(err){
+    devBusy = false;
+    if(err && err.message === "unauth") devStopPolling();
+  });
+}
+
+function devFmtAgo(tsText){
+  if(!tsText) return "从未上线";
+  var t = Date.parse(String(tsText).replace(/-/g,"/"));
+  if(isNaN(t)) return tsText;
+  var s = Math.max(0, Math.round((Date.now()-t)/1000));
+  if(s < 60) return s + " 秒前";
+  if(s < 3600) return Math.round(s/60) + " 分钟前";
+  return Math.round(s/3600) + " 小时前";
+}
+
+function devCmdText(lc){
+  if(!lc) return "";
+  var nm = {start:"开始监测", stop:"停止监测", ping:"探活"}[lc.cmd] || lc.cmd;
+  if(!lc.acked) return "⏳ " + nm + "（等待对方响应）";
+  return (lc.ok ? "✅ " : "⚠️ ") + nm + "：" + (lc.result || (lc.ok ? "成功" : "失败"));
+}
+
+/* 渲染其他终端清单（多选框 + 状态 + 最近指令结果） */
+function devRender(list, onlineSec){
+  devLastList = list || [];
+  var box = $("devList");
+  if(!box) return;
+  var prev = {};
+  var old = box.querySelectorAll("input[data-dev]");
+  for(var i=0;i<old.length;i++) prev[old[i].dataset.dev] = old[i].checked;
+  box.innerHTML = "";
+  if(!list || !list.length){
+    box.innerHTML = '<div class="dev-empty">还没有其它终端。用同一账号在别的手机/电脑打开本页，它们会自动出现在这里。</div>';
+    devUpdateBtn();
+    devSetCnt(0, 0);
+    return;
+  }
+  var onlineN = 0;
+  list.forEach(function(d){
+    if(d.online) onlineN++;
+    var row = document.createElement("label");
+    row.className = "dev-row" + (d.online ? "" : " off");
+    var st = d.state || {};
+    var stat = st.monitoring ? "监测中" : "待机";
+    var bits = [stat];
+    if(st.db != null) bits.push(st.db + " dB");
+    if(st.tag) bits.push(st.tag);
+    var ck = document.createElement("input");
+    ck.type = "checkbox"; ck.className = "dev-ck"; ck.dataset.dev = d.deviceId;
+    ck.checked = !!prev[d.deviceId];
+    row.appendChild(ck);
+    var main = document.createElement("span");
+    main.className = "dev-main";
+    main.innerHTML = '<b>' + (d.ip || "未知 IP") + '</b>' +
+      '<span class="dev-sub">' + (d.platform || "") + (d.name && d.name !== d.platform ? " · " + d.name : "") + '</span>' +
+      '<span class="dev-st' + (d.online ? "" : " gray") + '">' + (d.online ? "● 在线" : "○ 离线 · " + devFmtAgo(d.lastSeen)) + '</span>' +
+      '<span class="dev-run">' + bits.join(" · ") + '</span>' +
+      (devCmdText(d.lastCmd) ? '<span class="dev-res">' + devCmdText(d.lastCmd) + '</span>' : "");
+    row.appendChild(main);
+    box.appendChild(row);
+  });
+  devSetCnt(list.length, onlineN);
+  devUpdateBtn();
+}
+
+function devSetCnt(n, onlineN){
+  var el = $("devCnt");
+  if(el) el.textContent = n ? (onlineN + "/" + n + " 台在线") : "0 台";
+}
+
+function devSelected(){
+  var box = $("devList"); if(!box) return [];
+  var out = [];
+  var cks = box.querySelectorAll("input[data-dev]");
+  for(var i=0;i<cks.length;i++) if(cks[i].checked) out.push(cks[i].dataset.dev);
+  return out;
+}
+
+function devUpdateBtn(){
+  var n = devSelected().length;
+  var b1 = $("btnRemoteStart"), b2 = $("btnRemoteStop"), b3 = $("btnRemotePing");
+  if(b1) b1.disabled = !n;
+  if(b2) b2.disabled = !n;
+  if(b3) b3.disabled = !n;
+}
+
+function devSendCmd(cmd){
+  var targets = devSelected();
+  if(!targets.length){ toast("先勾选要控制的终端"); return; }
+  var nm = {start:"开始监测", stop:"停止监测", ping:"探活"}[cmd] || cmd;
+  if(cmd !== "ping" && !confirm("确认让选中的 " + targets.length + " 台终端" + nm + "？")) return;
+  devSend("/api/devices/command", {deviceId: qsDeviceId(), cmd: cmd, targets: targets, args:{}})
+    .then(function(r){
+      if(r && r.ok){
+        toast("已下发：" + nm + " · " + r.queued + " 台（对方 4 秒内响应）");
+        setTimeout(devBeat, 1500);
+        setTimeout(devBeat, 5000);
+      }else{
+        toast("下发失败：" + ((r && r.err) || "未知错误"));
+      }
+    })
+    .catch(function(){ toast("下发失败：网络不可用"); });
+}
+
+var devLastBeatTs = 0;
+function devStartPolling(){
+  if(devTimer) return;
+  devBeat();
+  devTimer = setInterval(function(){
+    // 前台 4 秒一次；后台标签页降频到约 15 秒一次（既不省掉在线状态，也别让手机白耗电）
+    var gap = (document.visibilityState === "hidden") ? 15000 : DEV_POLL_MS;
+    if(Date.now() - devLastBeatTs < gap - 500) return;
+    devBeat();
+  }, 2000);
+}
+function devStopPolling(){
+  if(devTimer){ clearInterval(devTimer); devTimer = null; }
+}
+
+function initRemotePanel(){
+  var b1 = $("btnRemoteStart"), b2 = $("btnRemoteStop"), b3 = $("btnRemotePing"), b4 = $("btnRemoteRefresh");
+  if(!b1) return;
+  b1.addEventListener("click", function(){ devSendCmd("start"); });
+  b2.addEventListener("click", function(){ devSendCmd("stop"); });
+  if(b3) b3.addEventListener("click", function(){ devSendCmd("ping"); });
+  if(b4) b4.addEventListener("click", function(){
+    fetch(apiUrl("/api/devices?deviceId=" + encodeURIComponent(qsDeviceId())), {cache:"no-store"})
+      .then(function(r){ return r.json(); })
+      .then(function(j){ if(j && j.ok) devRender(j.devices || [], j.onlineSec || 15); })
+      .catch(function(){});
+  });
+  var box = $("devList");
+  if(box) box.addEventListener("change", devUpdateBtn);
+  document.addEventListener("visibilitychange", function(){
+    if(document.visibilityState === "visible") devBeat();
+  });
+  devStartPolling();
+}
+initRemotePanel();
+
+/* 供控制台/自动化调试：查看本机 deviceId、当前列表、直接勾选与下发 */
+window.qsRemote = {
+  deviceId: qsDeviceId,
+  beat: devBeat,
+  list: function(){ return devLastList; },
+  select: function(ids){
+    var box = $("devList"); if(!box) return 0;
+    var set = {}; (ids || []).forEach(function(x){ set[String(x)] = 1; });
+    var cks = box.querySelectorAll("input[data-dev]"), n = 0;
+    for(var i=0;i<cks.length;i++){ cks[i].checked = !!set[cks[i].dataset.dev]; if(cks[i].checked) n++; }
+    devUpdateBtn();
+    return n;
+  },
+  send: devSendCmd
+};
+
 })();
