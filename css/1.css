@@ -375,3 +375,26 @@ table.admin-tbl td.ops button.danger{color:var(--red);border-color:rgba(239,68,6
 .dev-run{grid-column:1/-1;font-size:11px;color:#9fb3c6}
 .dev-res{grid-column:1/-1;font-size:11px;color:var(--muted);border-top:1px dashed var(--line);padding-top:3px;margin-top:2px}
 .hint-line{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.6}
+
+/* ---------- 远程终端入口（有终端才出现）+ 浮动图层（2026-12-11） ---------- */
+.nav-remote{background:transparent;cursor:pointer;font-family:inherit;color:#9fb3c6;border-color:rgba(159,179,198,.3);background:rgba(159,179,198,.08)}
+.nav-remote:hover{color:#d8e6f2;border-color:rgba(159,179,198,.7);background:rgba(159,179,198,.16);box-shadow:0 0 12px rgba(159,179,198,.2);transform:translateY(-1px)}
+.nav-remote .dot-live{width:7px;height:7px;border-radius:50%;background:#5b6b7a;box-shadow:0 0 0 rgba(0,0,0,0)}
+.nav-remote .dot-live.on{background:#34D399;box-shadow:0 0 8px #34D399;animation:qsPulse 1.6s ease-in-out infinite}
+@keyframes qsPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(1.35)}}
+.rn-badge{font-family:var(--mono);font-size:10px;min-width:16px;height:16px;line-height:16px;text-align:center;padding:0 4px;border-radius:8px;background:rgba(52,211,153,.18);color:#7DF3C3;border:1px solid rgba(52,211,153,.4)}
+
+.rf-mask{position:fixed;inset:0;background:rgba(3,7,10,.62);backdrop-filter:blur(2px);z-index:60}
+.rf{position:fixed;z-index:61;left:50%;top:50%;transform:translate(-50%,-50%);width:min(560px,94vw);max-height:86vh;overflow:auto;
+  background:var(--panel);border:1px solid #2b3d4d;border-radius:14px;padding:14px;box-shadow:0 24px 60px rgba(0,0,0,.6)}
+.rf-h{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.rf-h .rf-t{font-size:14px;font-weight:700}
+.rf-h .cnt{font-family:var(--mono);font-size:11px;color:var(--muted);margin-left:auto}
+.rf-x{width:30px;height:30px;flex:0 0 auto;border-radius:50%;border:1px solid var(--line);background:var(--panel2);color:var(--muted);font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+.rf-x:hover{color:#fff;border-color:#3d5266;background:#1b2833}
+.rf .btns{margin-top:10px}
+body.rf-on{overflow:hidden}
+@media (max-width:560px){
+  .rf{left:0;right:0;bottom:0;top:auto;transform:none;width:100%;max-height:82vh;border-radius:16px 16px 0 0;padding:12px 12px 18px}
+  .rf .btn{flex:1 1 44%;min-height:42px}
+}

@@ -9,7 +9,7 @@
 <meta http-equiv="Pragma" content="no-cache" />
 <meta http-equiv="Expires" content="0" />
 <title>传感器监测台 · 声·录像</title>
-<link href="css/1.css?v=20261117a" rel="stylesheet">
+<link href="css/1.css?v=20261211d" rel="stylesheet">
 </head>
 <body>
 <div id="wrap">
@@ -23,6 +23,9 @@
     <nav class="nav" aria-label="功能导航">
       <a class="nav-link nav-video" href="review.html"><span class="nav-dot"></span>视频回看</a>
       <a class="nav-link nav-audio" href="export_logs.html"><span class="nav-dot"></span>噪声回播</a>
+      <button type="button" class="nav-link nav-remote" id="navRemote" hidden title="同账号的其他终端在线，点击远程控制">
+        <span class="dot-live" id="remoteDot"></span>远程终端<span class="rn-badge" id="remoteBadge">0</span>
+      </button>
     </nav>
   </header>
   <section class="dashboard">
@@ -54,23 +57,6 @@
   <section class="wave">
     <div class="w-h"><span class="nm" id=sssb>声波</span><span class="live-db" id="liveDb">-- dB</span></div>
     <canvas id="scope"></canvas>
-  </section>
-
-  <section class="zone" id="remoteZone">
-    <div class="z-h">
-      <span class="nm">同账号其他终端</span>
-      <span class="cnt" id="devCnt">0 台</span>
-    </div>
-    <div class="dev-list" id="devList">
-      <div class="dev-empty">用同一账号在别的手机/电脑打开本页，它就会出现在这里（每 4 秒自动刷新）。</div>
-    </div>
-    <div class="btns">
-      <button class="btn primary" id="btnRemoteStart" disabled>远程开始监测</button>
-      <button class="btn red" id="btnRemoteStop" disabled>远程停止</button>
-      <button class="btn" id="btnRemotePing" disabled>探活</button>
-      <button class="btn" id="btnRemoteRefresh">刷新列表</button>
-    </div>
-    <div class="hint-line" id="devHint">勾选终端后可远程让它开始/停止采集；指令经服务端中转，2 分钟内未响应即作废。</div>
   </section>
 
   <section class="zone" id="logZone">
@@ -115,9 +101,30 @@
     </table></div>
   </section>
 </div>
+
+<!-- 远程控制浮动图层：只有存在"同账号其他终端"时，头部入口才出现，点开才显示这块 -->
+<div class="rf-mask" id="rfMask" hidden></div>
+<section class="rf" id="remoteFloat" hidden role="dialog" aria-modal="true" aria-labelledby="rfTitle">
+  <div class="rf-h">
+    <span class="rf-t" id="rfTitle">同账号其他终端</span>
+    <span class="cnt" id="devCnt">0 台</span>
+    <button type="button" class="rf-x" id="rfClose" aria-label="关闭">×</button>
+  </div>
+  <div class="dev-list" id="devList">
+    <div class="dev-empty">用同一账号在别的手机/电脑打开本页，它就会出现在这里（每 4 秒自动刷新）。</div>
+  </div>
+  <div class="btns">
+    <button class="btn primary" id="btnRemoteStart" disabled>远程开始监测</button>
+    <button class="btn red" id="btnRemoteStop" disabled>远程停止</button>
+    <button class="btn" id="btnRemotePing" disabled>探活</button>
+    <button class="btn" id="btnRemoteRefresh">刷新列表</button>
+  </div>
+  <div class="hint-line" id="devHint">勾选终端后可远程让它开始/停止采集；指令经服务端中转，2 分钟内未响应即作废。</div>
+</section>
+
 <div class="toast" id="toast"></div>
 <script src="js/auth-ui.js?v=20261207b"></script>
 <script src="js/player.js?v=20261120a"></script>
-<script src="js/1.js?v=20261211c"></script>
+<script src="js/1.js?v=20261211d"></script>
 </body>
 </html>

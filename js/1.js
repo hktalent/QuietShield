@@ -2895,6 +2895,7 @@ function devRender(list, onlineSec){
     box.innerHTML = '<div class="dev-empty">还没有其它终端。用同一账号在别的手机/电脑打开本页，它们会自动出现在这里。</div>';
     devUpdateBtn();
     devSetCnt(0, 0);
+    devSyncEntry(0, 0);
     return;
   }
   var onlineN = 0;
@@ -2923,6 +2924,37 @@ function devRender(list, onlineSec){
   });
   devSetCnt(list.length, onlineN);
   devUpdateBtn();
+  devSyncEntry(list.length, onlineN);
+}
+
+/* 顶部入口与浮动图层：没有其他终端就整块藏起来（没有可操作对象时按钮毫无意义） */
+var rfOpen = false;
+function devSyncEntry(total, onlineN){
+  var nav = $("navRemote");
+  if(nav) nav.hidden = !total;
+  var dot = $("remoteDot");
+  if(dot) dot.className = "dot-live" + (onlineN ? " on" : "");
+  var bd = $("remoteBadge");
+  if(bd) bd.textContent = String(onlineN || total || 0);
+  if(!total && rfOpen) rfClose();
+}
+function rfOpenPanel(){
+  var f = $("remoteFloat"), m = $("rfMask");
+  if(!f) return;
+  rfOpen = true;
+  f.hidden = false; if(m) m.hidden = false;
+  document.body.classList.add("rf-on");
+  var c = $("btnRemoteStart");
+  if(c) c.focus({preventScroll:true});
+}
+function rfClose(){
+  var f = $("remoteFloat"), m = $("rfMask");
+  rfOpen = false;
+  if(f) f.hidden = true;
+  if(m) m.hidden = true;
+  document.body.classList.remove("rf-on");
+  var nav = $("navRemote");
+  if(nav && !nav.hidden) nav.focus({preventScroll:true});
 }
 
 function devSetCnt(n, onlineN){
@@ -2991,6 +3023,13 @@ function initRemotePanel(){
       .then(function(j){ if(j && j.ok) devRender(j.devices || [], j.onlineSec || 15); })
       .catch(function(){});
   });
+  var nav = $("navRemote");
+  if(nav) nav.addEventListener("click", function(){ rfOpen ? rfClose() : rfOpenPanel(); });
+  var x = $("rfClose");
+  if(x) x.addEventListener("click", rfClose);
+  var mask = $("rfMask");
+  if(mask) mask.addEventListener("click", rfClose);
+  document.addEventListener("keydown", function(e){ if(e.key === "Escape" && rfOpen) rfClose(); });
   var box = $("devList");
   if(box) box.addEventListener("change", devUpdateBtn);
   document.addEventListener("visibilitychange", function(){
@@ -3013,7 +3052,9 @@ window.qsRemote = {
     devUpdateBtn();
     return n;
   },
-  send: devSendCmd
+  send: devSendCmd,
+  open: rfOpenPanel,
+  close: rfClose
 };
 
 })();
