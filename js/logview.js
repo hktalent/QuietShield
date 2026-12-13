@@ -47,6 +47,48 @@
     return b;
   }
 
+  /* ---- 与波形图同一条阀值：白天(06:00–22:00) 55 dB、夜间 45 dB ----
+   * 波形上「只看超标」默认开，表格行也一起过滤；取消勾选立即恢复。 */
+  var onlyOver = true;
+
+  function limitOfHour(hour) { return (hour >= 6 && hour < 22) ? 55 : 45; }
+
+  function rowHour(tr) {
+    var t = tr && tr.firstChild ? tr.firstChild.textContent : "";
+    var m = /(\d{2}):\d{2}:\d{2}/.exec(t || "");
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  function applyRowFilter() {
+    var body = $("logBody");
+    if (!body) return;
+    var rows = body.querySelectorAll("tr.log-row");
+    var hidden = 0;
+    Array.prototype.forEach.call(rows, function (tr) {
+      var peak = parseFloat(tr.dataset.peak);
+      var hour = rowHour(tr);
+      var hide = false;
+      if (onlyOver && isFinite(peak) && hour != null) hide = peak < limitOfHour(hour);
+      tr.hidden = hide;
+      if (hide) hidden++;
+    });
+    var note = body.querySelector("tr.qs-filter-note");
+    if (hidden && !note) {
+      note = document.createElement("tr");
+      note.className = "qs-filter-note";
+      note.innerHTML = '<td colspan="7" class="pg-loading">本页已隐藏 ' + hidden +
+        ' 条低于阀值的样本（取消波形卡片的「只看超标」可显示）</td>';
+      body.insertBefore(note, body.firstChild);
+    } else if (note) {
+      if (hidden) {
+        note.firstChild.innerHTML = '本页已隐藏 ' + hidden +
+          ' 条低于阀值的样本（取消波形卡片的「只看超标」可显示）';
+      } else {
+        note.remove();
+      }
+    }
+  }
+
   function renderRows() {
     var body = $("logBody");
     body.innerHTML = "";
@@ -58,6 +100,7 @@
       var tr = document.createElement("tr");
       tr.className = "log-row";
       tr.dataset.ts = r.ts == null ? "" : String(r.ts);   // 与波形图联动用
+      tr.dataset.peak = r.peak == null ? "" : String(r.peak);  // 阀值过滤用
       var td1 = document.createElement("td");
       td1.textContent = r.t || "";
       if (r.locTitle) td1.title = "📍 " + r.locTitle;
@@ -98,6 +141,7 @@
 
       body.appendChild(tr);
     });
+    applyRowFilter();
   }
 
   function pageNumbers(n, cur) {
@@ -236,6 +280,11 @@
     bindSort();
     bindExport();
     bindRowWaveSync();
+    // 波形卡片的「只看超标」开关联动表格行
+    window.addEventListener("qs:onlyover", function (ev) {
+      onlyOver = !!(ev && ev.detail && ev.detail.on);
+      applyRowFilter();
+    });
     loadPage(0);
   }
 

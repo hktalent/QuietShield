@@ -262,8 +262,10 @@ table.log-tbl tbody tr.log-row.row-hi>td:first-child{box-shadow:inset 3px 0 0 #7
 .wave-card .lg{display:inline-flex;align-items:center;gap:4px}
 .wave-card .lg::before{content:"";width:12px;height:2px;background:var(--cyan);display:inline-block}
 .wave-card .lg-pt::before{background:var(--cyan);height:6px;width:3px;border-radius:1px}
-.wave-card .lg-line::before{background:var(--amber);height:0;border-top:2px dashed var(--amber)}
-.wave-card .lg-day::before{background:var(--red);height:0;border-top:2px dashed var(--red)}
+.wave-card .lg-limit::before{background:var(--red);height:0;border-top:2px dashed var(--red)}
+.wave-card .wc-only{display:inline-flex;align-items:center;gap:5px;margin-left:auto;margin-right:8px;font-size:11px;font-family:var(--mono);color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap}
+.wave-card .wc-only input{accent-color:var(--red);width:13px;height:13px;margin:0;cursor:pointer}
+.wave-card .wc-only:hover{color:var(--text)}
 .wave-card .lg-tag::before{background:var(--green);height:6px;width:3px;border-radius:1px}
 .wave-card .lg-hint::before{display:none}
 @media(max-width:480px){

@@ -291,7 +291,9 @@ LOC_PENDING = "—"
 # 分页外壳标记：写在文件开头 300 字节内，用于区分「外壳」与旧版整文件日志
 SHELL_MARK = 'name="qs-shell"'
 # 静态资源版本号：写进日志页 URL，强制浏览器取最新 CSS/JS（避免旧脚本不带标签过滤参数）
-ASSET_VER = "20261209a"
+ASSET_VER = "20261213b"
+# 外壳结构版本：模板结构变了就升这个号，重启时 refresh_shell_markup 会把所有日志页重写成新外壳
+SHELL_VER = "20261213b"
 
 
 PAGE_SIZE = 20           # 每页最多显示条数
@@ -321,7 +323,7 @@ LOG_SHELL = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="qs-shell" content="paged">
+<meta name="qs-shell" content="paged-{shell_ver}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>噪声监测服务端日志 {tag_label}{early_tag} {boot_time}</title>
 <link href="../css/1.css?v={asset_ver}" rel=stylesheet>
@@ -344,6 +346,9 @@ LOG_SHELL = """<!DOCTYPE html>
 <section class="wave-card" id="waveCard">
   <div class="wc-h">
     <span class="nm">当日噪声波形</span>
+    <label class="wc-only" for="waveOnlyOver" title="默认只画超过阀值（白天 55 dB / 夜间 45 dB）的样本，取消勾选显示全部">
+      <input type="checkbox" id="waveOnlyOver" checked>只看超标
+    </label>
     <span class="wc-sub" id="waveSub">加载中…</span>
   </div>
   <div class="wc-wrap" id="waveWrap">
@@ -352,10 +357,9 @@ LOG_SHELL = """<!DOCTYPE html>
   </div>
   <div class="wc-legend">
     <span class="lg lg-pt">峰值 dB</span>
-    <span class="lg lg-line">夜间 45 dB</span>
-    <span class="lg lg-day">白天 55 dB</span>
+    <span class="lg lg-limit">红色虚线 = 阀值（白天 55 / 夜间 45 dB）</span>
     <span class="lg lg-tag">本页标签</span>
-    <span class="lg lg-hint">柱宽 = 时长（√ 压缩，1 秒≈5px / 60 秒≈22px）· 鼠标停在图上或日志行上都能看到具体时刻与分贝</span>
+    <span class="lg lg-hint">默认只画超标样本 · 柱宽 = 时长（√ 压缩，1 秒≈5px / 60 秒≈22px）· 鼠标停在图上或日志行上都能看到具体时刻与分贝</span>
   </div>
 </section>
 
@@ -2308,6 +2312,7 @@ def write_log_shell_file(log_file_path, date, early=False, loc_line=None, tag=""
             .replace("{tag_label}", tag_label)
             .replace("{early_tag}", "（凌晨 01:00-06:00）" if early else "")
             .replace("{asset_ver}", ASSET_VER)
+            .replace("{shell_ver}", SHELL_VER)
             .replace("{cfg}", cfg))
     with _io_lock:
         with open(log_file_path, "w", encoding="utf-8") as f:
@@ -2341,8 +2346,8 @@ def refresh_shell_markup():
             continue
         if SHELL_MARK not in text[:400]:
             continue          # 旧版（数据内嵌在 HTML 里）的日志：交给迁移逻辑，不覆盖
-        if 'id="dayWave"' in text and "auth-ui.js" in text:
-            continue          # 已是最新外壳
+        if ('content="paged-%s"' % SHELL_VER) in text[:400]:
+            continue          # 已是最新外壳（结构版本一致）
         m = _BOOT_TIME_RE.search(text)
         boot_time = m.group(1) if m else None
         lm = _LOC_LINE_RE.search(text)

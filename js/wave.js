@@ -21,6 +21,16 @@
   var focusIdx = -1;  // 表格行悬停联动高亮的项
   var pendingFocus = null;
   var dbMin = 30, dbMax = 90;
+  /* 阈值：白天（06:00–22:00）55 dB(A)、夜间 45 dB(A)，一条随时刻变化的红色虚线。
+   * 默认「只看超标」：低于阈值的样本不画，让超标事件一眼可见；勾掉就恢复全量。 */
+  var onlyOver = true;
+  function limitAt(sec) { return (sec >= 6 * 3600 && sec < 22 * 3600) ? 55 : 45; }
+  function isOver(p) { return p.db >= limitAt(p.sec); }
+  function visibleIdx() {
+    var out = [];
+    for (var i = 0; i < pts.length; i++) if (!onlyOver || isOver(pts[i])) out.push(i);
+    return out;
+  }
 
   function pad2(n) { return n < 10 ? "0" + n : "" + n; }
 
@@ -115,26 +125,44 @@
     }
     ctx.textBaseline = "top";
 
-    // 判定线：夜间 45 / 白天 55（《噪声污染防治法》扰民参考），标注放右侧避开刻度
-    [45, 55].forEach(function (db) {
-      if (db < dbMin || db > dbMax) return;
-      var y = yOf(db, h);
+    // 阈值阶梯线（红色虚线）：00:00–06:00 与 22:00–24:00 是 45 dB，06:00–22:00 是 55 dB
+    (function drawLimit() {
+      var seg = [[0, 6 * 3600, 45], [6 * 3600, 22 * 3600, 55], [22 * 3600, DAY, 45]];
       ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = db === 45 ? "rgba(245,166,35,.55)" : "rgba(239,68,68,.5)";
-      ctx.lineWidth = 1;
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = "rgba(239,68,68,.75)";
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(PAD.l, y);
-      ctx.lineTo(w - PAD.r, y);
+      seg.forEach(function (g, k) {
+        var y = yOf(g[2], h);
+        var x1 = xOf(g[0], w), x2 = xOf(g[1], w);
+        if (k === 0) ctx.moveTo(x1, y); else ctx.lineTo(x1, y);
+        ctx.lineTo(x2, y);
+      });
       ctx.stroke();
       ctx.restore();
-      ctx.textAlign = "right";
       ctx.textBaseline = "bottom";
-      ctx.fillStyle = db === 45 ? "rgba(245,166,35,.9)" : "rgba(239,68,68,.9)";
-      ctx.fillText(db + (db === 45 ? " dB 夜间" : " dB 白天"), w - PAD.r - 2, y - 1);
+      ctx.font = "9px ui-monospace,SFMono-Regular,Menlo,monospace";
+      ctx.fillStyle = "rgba(239,68,68,.95)";
+      var y55 = yOf(55, h), y45 = yOf(45, h);
+      function tag(txt, x, y, align) {
+        var tw = ctx.measureText(txt).width;
+        var lx = align === "center" ? x - tw / 2 : x;
+        ctx.save();
+        ctx.fillStyle = "rgba(8,12,16,.86)";
+        ctx.fillRect(lx - 2, y - 10, tw + 5, 11);
+        ctx.restore();
+        ctx.textAlign = align || "left";
+        ctx.fillText(txt, x, y);
+      }
+      if (w >= 420) {
+        tag("45 dB 夜间", xOf(0, w) + 3, y45 - 1, "left");
+        tag("45 dB 夜间", xOf(22 * 3600, w) + 4, y45 - 1, "left");
+      }
+      tag("55 dB 白天", xOf(14 * 3600, w), y55 - 1, "center");
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-    });
+    })();
 
     if (!pts.length) {
       ctx.fillStyle = "#5E6E7C";
@@ -145,9 +173,20 @@
     }
 
     var baseY = yOf(dbMin, h);
+    var shown = visibleIdx();
+
+    if (!shown.length) {
+      ctx.fillStyle = "#5E6E7C";
+      ctx.textAlign = "center";
+      ctx.font = "12px -apple-system,PingFang SC,sans-serif";
+      ctx.fillText("没有超过阀值的样本（勾选「显示全部」可看全量）", w / 2, h / 2 - 6);
+      ctx.textAlign = "left";
+      return;
+    }
 
     // 事件包络：高度=峰值，宽度=时长（√ 压缩，见 barW）
-    pts.forEach(function (p, i) {
+    shown.forEach(function (i) {
+      var p = pts[i];
       var x = xOf(p.sec, w);
       var bw = barW(p.durSec);
       var y = yOf(p.db, h);
@@ -164,9 +203,10 @@
     ctx.beginPath();
     ctx.strokeStyle = "rgba(34,211,238,.35)";
     ctx.lineWidth = 1;
-    pts.forEach(function (p, i) {
+    shown.forEach(function (i, k) {
+      var p = pts[i];
       var x = xOf(p.sec, w), y = yOf(p.db, h);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
     ctx.stroke();
 
@@ -231,7 +271,9 @@
   function nearestIdx(px) {
     var sz = cssSize();
     var best = -1, bestD = 1e9;
-    for (var i = 0; i < pts.length; i++) {
+    var shown = visibleIdx();
+    for (var k = 0; k < shown.length; k++) {
+      var i = shown[k];
       var d = Math.abs(xOf(pts[i].sec, sz.w) - px);
       if (d < bestD) { bestD = d; best = i; }
     }
@@ -286,6 +328,18 @@
     }, { passive: false });
     canvas.addEventListener("touchend", function () { setTimeout(clear, 2200); });
     window.addEventListener("resize", function () { draw(); });
+    var cb = document.getElementById("waveOnlyOver");
+    if (cb) {
+      onlyOver = !!cb.checked;
+      cb.addEventListener("change", function () {
+        onlyOver = !!cb.checked;
+        hover = -1; if (tip) tip.hidden = true;
+        summarize();
+        draw();
+        // 表格行也同步过滤/恢复（logview.js 监听这个事件）
+        try { window.dispatchEvent(new CustomEvent("qs:onlyover", { detail: { on: onlyOver } })); } catch (e) {}
+      });
+    }
     if (window.ResizeObserver && wrap) {
       new ResizeObserver(function () { draw(); }).observe(wrap);
     }
@@ -298,7 +352,12 @@
       sum += p.db;
       if (p.db > maxP.db) maxP = p;
     });
-    sub.textContent = pts.length + " 条事件 · 峰值 " + maxP.db + " dB（" +
+    var overN = 0;
+    pts.forEach(function (p) { if (isOver(p)) overN++; });
+    var head = onlyOver
+      ? "超标 " + overN + " / 共 " + pts.length + " 条（已隐藏 " + (pts.length - overN) + " 条低于阀值）"
+      : "共 " + pts.length + " 条事件";
+    sub.textContent = head + " · 峰值 " + maxP.db + " dB（" +
       maxP.t.slice(11) + "）· 均值 " + (sum / pts.length).toFixed(1) + " dB" +
       (cfg.tag ? " · 绿色为本页标签" : "");
   }
@@ -361,7 +420,8 @@
       if (hover < 0 && tip) tip.hidden = true;
       draw();
     },
-    widthOf: function (sec) { return barW(sec); }
+    widthOf: function (sec) { return barW(sec); },
+    onlyOver: function () { return onlyOver; }
   };
   window.DayWave = api;
 })();
