@@ -291,9 +291,9 @@ LOC_PENDING = "—"
 # 分页外壳标记：写在文件开头 300 字节内，用于区分「外壳」与旧版整文件日志
 SHELL_MARK = 'name="qs-shell"'
 # 静态资源版本号：写进日志页 URL，强制浏览器取最新 CSS/JS（避免旧脚本不带标签过滤参数）
-ASSET_VER = "20261213b"
+ASSET_VER = "20261213d"
 # 外壳结构版本：模板结构变了就升这个号，重启时 refresh_shell_markup 会把所有日志页重写成新外壳
-SHELL_VER = "20261213b"
+SHELL_VER = "20261213d"
 
 
 PAGE_SIZE = 20           # 每页最多显示条数
@@ -359,7 +359,7 @@ LOG_SHELL = """<!DOCTYPE html>
     <span class="lg lg-pt">峰值 dB</span>
     <span class="lg lg-limit">红色虚线 = 阀值（白天 55 / 夜间 45 dB）</span>
     <span class="lg lg-tag">本页标签</span>
-    <span class="lg lg-hint">默认只画超标样本 · 柱宽 = 时长（√ 压缩，1 秒≈5px / 60 秒≈22px）· 鼠标停在图上或日志行上都能看到具体时刻与分贝</span>
+    <span class="lg lg-hint">默认只画超标样本 · 点柱子直接定位到下表对应记录（自动翻页）· 柱宽 = 时长（√ 压缩）· 鼠标停在图上或行上可看时刻与分贝</span>
   </div>
 </section>
 
@@ -1416,8 +1416,12 @@ def _log_where(date, early=False, tag="", uid=None):
     return where, args
 
 
-def query_log_page(date, page=0, size=PAGE_SIZE, sort="time", early=False, tag="", uid=None):
-    """按日期取一页（sort: time / time_desc / peak_desc / peak_asc）"""
+def query_log_page(date, page=0, size=PAGE_SIZE, sort="time", early=False, tag="", uid=None,
+                   find_ts=None):
+    """按日期取一页（sort: time / time_desc / peak_desc / peak_asc）。
+
+    find_ts 非空时额外返回该条记录在这份排序结果中的位置（locate.index / locate.page），
+    供波形图点击柱子后直接跳到对应表格页，不用前端一页页试。"""
     init_db()
     where, args = _log_where(date, early, tag, uid)
     order = _SORT_SQL.get(sort, _SORT_SQL["time"])
@@ -1426,6 +1430,7 @@ def query_log_page(date, page=0, size=PAGE_SIZE, sort="time", early=False, tag="
         size = max(1, min(200, int(size or PAGE_SIZE)))
     except (TypeError, ValueError):
         page, size = 0, PAGE_SIZE
+    locate = None
     with _db_lock:
         con = _db_conn()
         try:
@@ -1433,10 +1438,34 @@ def query_log_page(date, page=0, size=PAGE_SIZE, sort="time", early=False, tag="
             rows = con.execute(
                 f"SELECT * FROM records WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 args + [size, page * size]).fetchall()
+            if find_ts:
+                key = str(find_ts)
+                hit = con.execute(
+                    f"SELECT ts FROM records WHERE {where} AND ts=?", args + [key]).fetchone()
+                if hit:
+                    if sort == "time_desc":
+                        cmp, tail = "ts>?", args
+                    elif sort in ("peak_desc", "peak_asc"):
+                        # 按峰值排序时位置没有意义：告诉前端这条记录存在，让它切回按时间排
+                        cmp, tail = None, None
+                    else:
+                        cmp, tail = "ts<?", args
+                    if cmp:
+                        idx = con.execute(
+                            f"SELECT COUNT(*) FROM records WHERE {where} AND {cmp}",
+                            tail + [key]).fetchone()[0]
+                        locate = {"ts": key, "index": idx, "page": idx // size,
+                                  "size": size, "sort": sort}
+                    else:
+                        locate = {"ts": key, "index": None, "page": None,
+                                  "size": size, "sort": sort, "needTimeSort": True}
         finally:
             con.close()
-    return {"date": date, "tag": tag, "page": page, "size": size, "total": total,
-            "rows": [_row_to_record(r) for r in rows]}
+    out = {"date": date, "tag": tag, "page": page, "size": size, "total": total,
+           "rows": [_row_to_record(r) for r in rows]}
+    if find_ts:
+        out["locate"] = locate
+    return out
 
 
 def query_log_range(start, end, tag="", uid=None):
@@ -3482,7 +3511,8 @@ class MyHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": True})
 
     def _handle_log_list(self, parsed):
-        """GET /api/log/list?date=&page=&size=&sort=&early= —— 按页取日志记录（数据库直查）"""
+        """GET /api/log/list?date=&page=&size=&sort=&early=&ts= —— 按页取日志记录（数据库直查）
+        ts= 时额外返回该条记录所在页（locate），供波形图点击定位用。"""
         q = parse_qs(parsed.query)
         date = q.get("date", [""])[0]
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
@@ -3500,7 +3530,9 @@ class MyHandler(SimpleHTTPRequestHandler):
         early = q.get("early", ["0"])[0] in ("1", "true", "yes")
         tag = q.get("tag", [""])[0]
         # 普通用户只看得到自己的记录；管理员不过滤（None）
-        data = query_log_page(date, page, size, sort, early, tag, _uid_scope(self.current_user()))
+        find_ts = q.get("ts", [""])[0] or None
+        data = query_log_page(date, page, size, sort, early, tag, _uid_scope(self.current_user()),
+                              find_ts=find_ts)
         self.send_response(200)
         self._set_cors()
         self.send_header("Content-Type", "application/json; charset=utf-8")

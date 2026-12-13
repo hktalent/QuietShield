@@ -327,6 +327,18 @@
       }
     }, { passive: false });
     canvas.addEventListener("touchend", function () { setTimeout(clear, 2200); });
+    /* 点柱子 → 表格里定位到这一条（logview.js 的 reveal：翻页、排序、超标过滤都会自动绕过），
+     * 定位后那一行会闪烁标出，行上就是 🔊 5 倍音量播放按钮。 */
+    function jumpAt(clientX) {
+      var rect = canvas.getBoundingClientRect();
+      var i = nearestIdx(clientX - rect.left);
+      if (i < 0 || !pts[i] || !pts[i].ts) return false;
+      if (window.LogView && window.LogView.reveal) { window.LogView.reveal(pts[i].ts); return true; }
+      return false;
+    }
+    canvas.addEventListener("click", function (e) {
+      if (jumpAt(e.clientX)) { hover = nearestIdx(e.clientX - canvas.getBoundingClientRect().left); draw(); }
+    });
     window.addEventListener("resize", function () { draw(); });
     var cb = document.getElementById("waveOnlyOver");
     if (cb) {

@@ -14,7 +14,7 @@
     });
   }
 
-  function loadPage(i) {
+  function loadPage(i, after) {
     var pages = Math.max(1, Math.ceil(S.total / S.size));
     if (i < 0 || i >= (S.total ? pages : 1)) return;
     S.page = i;
@@ -32,6 +32,7 @@
       });
       renderRows();
       renderPager();
+      if (typeof after === "function") after();
     }).catch(function (e) {
       $("logBody").innerHTML = '<tr><td colspan="7" class="pg-err">本页数据加载失败：' + e.message + '</td></tr>';
     });
@@ -69,6 +70,7 @@
       var hour = rowHour(tr);
       var hide = false;
       if (onlyOver && isFinite(peak) && hour != null) hide = peak < limitOfHour(hour);
+      if (tr.dataset.force === "1") hide = false;   // 从波形图点进来、要定位的那一行必须露出来
       tr.hidden = hide;
       if (hide) hidden++;
     });
@@ -142,6 +144,77 @@
       body.appendChild(tr);
     });
     applyRowFilter();
+  }
+
+  /* ---------- 波形 → 表格定位 ----------
+   * 点波形里的柱子：定位到这条记录所在的那一页、滚到眼前并闪烁标出，
+   * 直接用行上那个 🔊 5 倍音量按钮播放。翻页/排序/超标过滤都自动绕过。 */
+  function findRow(ts) {
+    var body = $("logBody");
+    if (!body) return null;
+    var rows = body.querySelectorAll("tr.log-row");
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].dataset.ts === String(ts)) return rows[i];
+    }
+    return null;
+  }
+
+  function flashRow(tr, ts) {
+    if (!tr) return;
+    if (tr.hidden) { tr.dataset.force = "1"; applyRowFilter(); }
+    try { tr.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) { tr.scrollIntoView(); }
+    tr.classList.remove("row-flash");
+    void tr.offsetWidth;        // 重启动画
+    tr.classList.add("row-flash");
+    setTimeout(function () { tr.classList.remove("row-flash"); }, 2600);
+    // 复用行↔波形联动：鼠标划过这一行，波形上同步打高亮
+    tr.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+  }
+
+  function locateNote(msg) {
+    var body = $("logBody");
+    if (!body) return;
+    var el = body.querySelector("tr.qs-locate-note");
+    if (!el) {
+      el = document.createElement("tr");
+      el.className = "qs-locate-note";
+      el.innerHTML = '<td colspan="7" class="pg-loading"></td>';
+      body.insertBefore(el, body.firstChild);
+    }
+    el.firstChild.textContent = msg;
+    setTimeout(function () { if (el.parentNode) el.remove(); }, 6000);
+  }
+
+  function reveal(ts, tries) {
+    ts = String(ts == null ? "" : ts);
+    if (!ts) return;
+    tries = tries || 0;
+    var here = findRow(ts);
+    if (here) { flashRow(here, ts); return; }
+    if (tries > 3) { locateNote("未能定位到该样本，可能已被删除或不属于当前账号"); return; }
+    // 首屏还没加载完（total 未知）时先等一下，别把定位请求丢了
+    if (!S.total && tries < 3) { setTimeout(function () { reveal(ts, tries + 1); }, 250); return; }
+    var url = "/api/log/list?date=" + encodeURIComponent(S.date) +
+      "&page=0&size=" + S.size + "&sort=" + S.sort +
+      (S.early ? "&early=1" : "") +
+      (S.tag ? "&tag=" + encodeURIComponent(S.tag) : "") +
+      "&ts=" + encodeURIComponent(ts);
+    fetchJSON(url).then(function (d) {
+      var loc = d && d.locate;
+      if (!loc) { locateNote("未能定位到该样本（记录不存在或不在本页范围）"); return; }
+      if (loc.needTimeSort) {          // 当前按峰值排序，先切回按时间再定位
+        S.sort = "time"; S.page = 0;
+        var ind = $("sortInd");
+        if (ind) ind.textContent = "";      // 表头排序箭头一起复位
+        loadPage(0, function () { reveal(ts, tries + 1); });
+        return;
+      }
+      if (typeof loc.page === "number" && loc.page !== S.page) {
+        loadPage(loc.page, function () { reveal(ts, tries + 1); });
+      } else {
+        setTimeout(function () { reveal(ts, tries + 1); }, 60);
+      }
+    }).catch(function (e) { locateNote("定位失败：" + e.message); });
   }
 
   function pageNumbers(n, cur) {
@@ -288,7 +361,7 @@
     loadPage(0);
   }
 
-  window.LogView = { init: init };
+  window.LogView = { init: init, reveal: reveal, findRow: findRow };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", init);
   } else {

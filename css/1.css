@@ -218,6 +218,16 @@ table.log-tbl td.au, table.log-tbl th:nth-child(5){width:1%;white-space:nowrap;o
 table.log-tbl tbody tr.log-row{cursor:default}
 table.log-tbl tbody tr.log-row.row-hi>td{background:rgba(125,243,195,.10)}
 table.log-tbl tbody tr.log-row.row-hi>td:first-child{box-shadow:inset 3px 0 0 #7DF3C3}
+/* 从波形图点柱子定位过来的那一行：闪两下琥珀色，之后回到普通行 */
+@keyframes qsRowFlash{
+  0%,100%{background:transparent}
+  20%,60%{background:rgba(245,166,35,.30)}
+  40%,80%{background:rgba(245,166,35,.10)}
+}
+table.log-tbl tbody tr.log-row.row-flash>td{animation:qsRowFlash 1.3s ease-in-out 2}
+table.log-tbl tbody tr.log-row.row-flash>td:first-child{box-shadow:inset 3px 0 0 var(--amber)}
+#dayWave{cursor:pointer}
+#dayWave:hover{cursor:pointer}
 /* 手机（竖屏 + 横屏都算窄屏）：字号和内边距各收一档，把宽度让给时间与录音 */
 @media(max-width:760px){
   body>table, table.log-tbl{font-size:10px}
