@@ -98,9 +98,60 @@ window_exists() {
 
 # ---------- 服务守护 ----------
 
+local_ip() {
+    ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true
+}
+
+# 证书自愈：DHCP 换了 IP（系统升级后重连 Wi-Fi 很常见）或换了主机名时，
+# server.crt 的 SAN 里还是旧 IP，手机/https://新IP 会直接报证书名不匹配连不上。
+# 启动前对比当前 en0 IP 与 mDNS 主机名，缺了就自动用 mkcert 重签（旧证书留 .bak）。
+ensure_cert() {
+    cd "$QS_DIR" || return 1
+    local ip hn need=0
+    ip="$(local_ip)"
+    hn="$(scutil --get LocalHostName 2>/dev/null || true)"
+    [ -f server.crt ] && [ -f server.key ] || need=1
+    if [ "$need" = "0" ]; then
+        openssl x509 -in server.crt -noout -checkip 127.0.0.1 >/dev/null 2>&1 || need=1
+        if [ -n "$ip" ]; then
+            openssl x509 -in server.crt -noout -checkip "$ip" >/dev/null 2>&1 || need=1
+        fi
+        if [ -n "$hn" ]; then
+            openssl x509 -in server.crt -noout -checkhost "$hn.local" >/dev/null 2>&1 || need=1
+        fi
+    fi
+    # 根 CA 公钥同步到项目根，手机可通过 https://<地址>/ca.crt 下载后安装信任
+    if command -v mkcert >/dev/null 2>&1; then
+        _caroot="$(mkcert -CAROOT 2>/dev/null || true)"
+        if [ -n "$_caroot" ] && [ -f "$_caroot/rootCA.pem" ]; then
+            cp -f "$_caroot/rootCA.pem" ca.crt 2>/dev/null || true
+        fi
+    fi
+    if [ "$need" = "0" ]; then
+        return 0
+    fi
+    if ! command -v mkcert >/dev/null 2>&1; then
+        log "证书不覆盖当前地址(IP=${ip:-?} 主机=${hn:-?})，且没装 mkcert：手机访问会报证书错误"
+        [ -f server.crt ] || { log "缺少 server.crt/server.key，服务起不来"; return 1; }
+        return 0
+    fi
+    log "证书未覆盖当前地址(IP=${ip:-?} 主机=${hn:-?})，自动重签"
+    cp -a server.crt "server.crt.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null
+    cp -a server.key "server.key.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null
+    local args=(localhost 127.0.0.1 ::1)
+    [ -n "$ip" ] && args+=("$ip")
+    [ -n "$hn" ] && args+=("$hn.local" "$hn")
+    if mkcert -cert-file server.crt -key-file server.key "${args[@]}" >>"$LOG_FILE" 2>&1; then
+        log "证书已重签：${ip:-?} / ${hn:-?}.local（有效期 3 年）"
+    else
+        log "证书重签失败，手机访问可能仍然报证书错误（详见 $LOG_FILE）"
+    fi
+}
+
 supervise_server() {
     load_env      # tmux 会话可能由 launchd/startAllSs.sh 拉起，环境变量不保证带过来
     cd "$QS_DIR" || { log "目录不存在: $QS_DIR"; return 1; }
+    ensure_cert
     while :; do
         "$PY" ./Server.py
         log "Server.py 退出(code=$?)，3s 后重启"

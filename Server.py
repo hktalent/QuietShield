@@ -4122,6 +4122,8 @@ class MyHandler(SimpleHTTPRequestHandler):
     # 不需要登录的静态资源与登录页（纯样式/脚本，不含任何数据）
     PUBLIC_PREFIX = ("/css/", "/js/", "/favicon")
     PUBLIC_PATHS = ("/login.html",)
+    # 根 CA 公钥（给手机装信任用）：只有公钥，没有私钥，匿名下载不泄露任何数据。
+    CA_FILES = ("/ca.crt", "/ca.pem")
 
     # 静态文件白名单：只放行"页面/样式/脚本/图标/证据包"，其它一律 404。
     # 旧实现把整个进程工作目录当站点根丢给 SimpleHTTPRequestHandler，
@@ -4130,6 +4132,27 @@ class MyHandler(SimpleHTTPRequestHandler):
     STATIC_EXT_OK = {".html", ".css", ".js", ".png", ".svg", ".ico", ".webmanifest",
                      ".jpg", ".jpeg", ".webp", ".gif", ".woff", ".woff2", ".ttf"}
     STATIC_DIR_OK = {"css", "js", "img", "assets", "favicon"}
+
+    def _serve_ca(self):
+        """下发 mkcert 根 CA 公钥（iOS/Android 装信任用），路径固定在项目根 ca.crt"""
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ca.crt")
+        if not os.path.isfile(path):
+            self.send_error(404, "ca not found")
+            return
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            self.send_error(404, "ca not found")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-x509-ca-cert")
+        self.send_header("Content-Disposition", 'inline; filename="quietshield-ca.crt"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _static_allowed(self, path):
         raw = unquote(path or "")
@@ -4165,6 +4188,11 @@ class MyHandler(SimpleHTTPRequestHandler):
         if path in ("/favicon.ico", "/favicon.svg"):
             self.send_response(204)
             self.end_headers()
+            return
+        # 根 CA 公钥下载：手机第一次访问时 TLS 还不受信任，必须先能把 CA 装进系统。
+        # 只发证书本身（不含 private key），所以不走登录。
+        if path in self.CA_FILES:
+            self._serve_ca()
             return
         # 样式与脚本放行：它们不含用户数据，放行也能让登录页正常渲染。
         # 注意必须先过白名单：/js/ 前缀的放行曾让 `/js/%2e%2e/%2e%2e/server.key`
